@@ -1,0 +1,20 @@
+{
+ "pick_flange_z_mm": 178,
+ "xy_offset_mm": [
+  0.0,
+  11.0
+ ],
+ "theta_rule": "theta_deg = image_angle_deg - 90, wrapped to [-90,90]",
+ "found_with": {
+  "pred_xy": [
+   482.7,
+   13.5
+  ],
+  "final_xy": [
+   482.7,
+   24.5
+  ],
+  "img_angle": 53.1,
+  "theta": -36.9
+ }
+}

@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""Spot it, sort it - Viam x Intel Robot Hackathon, Track 3 (armfarm10).
+
+One cycle per bolt:
+    home -> see bolt -> score (anomaly model) -> decide -> LOG -> pick -> bin -> home
+
+Modes
+    python sort_loop.py run [--items 6] [--aligned]   the judged run
+    python sort_loop.py score [--aligned]             score whatever is on the sheet, no motion
+    python sort_loop.py capture --label normal        save aligned training crops, no motion
+    python sort_loop.py home                          send the arm home
+
+Needs env vars VIAM_API_KEY and VIAM_API_KEY_ID (machine's CONNECT tab).
+"""
+import argparse
+import asyncio
+import csv
+import json
+import os
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import cv2
+import numpy as np
+from viam.components.arm import Arm
+from viam.components.camera import Camera
+from viam.components.gripper import Gripper
+from viam.components.switch import Switch
+from viam.media.video import CameraMimeType, ViamImage
+from viam.proto.common import Pose
+from viam.robot.client import RobotClient
+from viam.services.vision import VisionClient
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "vision"))
+from align import align_bolt  # noqa: E402
+from find_bolt import find_bolts  # noqa: E402
+
+# ----------------------------------------------------------------- settings --
+ADDRESS = os.environ.get("VIAM_ADDRESS", "armfarm10-main.310sld03v2.viam.cloud")
+
+CAM = "train-cam"          # wrist camera cropped to the orange sheet, valid at home-pose only
+VISION = "anomaly"         # viam-labs:anomalib:vision on ov-anomaly (Arc GPU, f32)
+HOME, DROPS = "home-pose", {"good": "drop-good", "reject": "drop-reject", "hold": "drop-hold"}
+
+# Decision thresholds on the anomaly score (0 = normal, 1 = anomalous).
+# Measured 13 Nov, model v1: good bolts 0.63-0.85, taped bolt 1.00.
+THRESH_GOOD = 0.88         # score below this  -> good bin
+THRESH_BAD = 0.97          # score at/above    -> reject bin; in between -> hold
+
+# Pick geometry (arm base frame, mm). Wrist flange heights, gripper pointing down.
+Z_HOVER = 290.0
+Z_PICK = 178.0
+GRIP_MISS_POS = 40         # gripper reports 0 (shut) .. 840 (open); below this = nothing held
+MAX_PICK_TRIES = 3
+
+# Item arrival: a bolt must sit still for this many frames before we act.
+STABLE_FRAMES = 2
+STABLE_PX = 6.0
+STABLE_DEG = 6.0
+
+CAL = json.loads((ROOT / "calibration" / "pixel_to_world.json").read_text())
+PICK = json.loads((ROOT / "calibration" / "pick_params.json").read_text())
+A = np.array(CAL["A"])                      # [u, v, 1] @ A -> [x_mm, y_mm]
+XY_OFFSET = np.array(PICK["xy_offset_mm"])  # correction found by test pick
+
+
+# ------------------------------------------------------------------ helpers --
+def now():
+    return time.time()
+
+
+def iso(t):
+    return datetime.fromtimestamp(t).isoformat(timespec="milliseconds")
+
+
+def pixel_to_world(u, v):
+    x, y = np.array([u, v, 1.0]) @ A + XY_OFFSET
+    return float(x), float(y)
+
+
+def gripper_theta(image_angle_deg):
+    """Wrist angle that makes the fingers close ACROSS the bolt.
+
+    Found by test: theta = image angle - 90, wrapped to [-90, 90) so the wrist
+    never turns more than 90 degrees (the gripper is symmetric).
+    """
+    t = image_angle_deg - 90.0
+    while t < -90.0:
+        t += 180.0
+    while t >= 90.0:
+        t -= 180.0
+    return t
+
+
+def decide(score):
+    if score < THRESH_GOOD:
+        return "good"
+    if score >= THRESH_BAD:
+        return "reject"
+    return "hold"
+
+
+def decision_confidence(decision, score):
+    """How sure we are of the decision, 0..1, for the judges' log."""
+    if decision == "good":
+        return 1.0 - score
+    if decision == "reject":
+        return score
+    # hold: we are confident only that it is ambiguous
+    mid = (THRESH_GOOD + THRESH_BAD) / 2
+    half = (THRESH_BAD - THRESH_GOOD) / 2
+    return 1.0 - abs(score - mid) / half
+
+
+def down_pose(x, y, z, theta):
+    return Pose(x=x, y=y, z=z, o_x=0, o_y=0, o_z=-1, theta=theta)
+
+
+# ------------------------------------------------------------- the station --
+class Station:
+    def __init__(self, robot):
+        self.robot = robot
+        self.arm = Arm.from_robot(robot, "arm")
+        self.gripper = Gripper.from_robot(robot, "gripper")
+        self.cam = Camera.from_robot(robot, CAM)
+        self.vision = VisionClient.from_robot(robot, VISION)
+        self.home_sw = Switch.from_robot(robot, HOME)
+        self.drop_sw = {k: Switch.from_robot(robot, v) for k, v in DROPS.items()}
+
+    async def frame(self):
+        imgs, _ = await self.cam.get_images()
+        buf = np.frombuffer(imgs[0].data, np.uint8)
+        return cv2.imdecode(buf, cv2.IMREAD_COLOR)
+
+    async def go_home(self):
+        await self.home_sw.set_position(2)
+
+    async def score(self, frame, bolt, aligned):
+        if aligned:
+            ok, jpg = cv2.imencode(".jpg", align_bolt(frame, bolt))
+            cls = await self.vision.get_classifications(
+                ViamImage(jpg.tobytes(), CameraMimeType.JPEG), 1)
+        else:
+            cls = await self.vision.get_classifications_from_camera(CAM, 1)
+        c = cls[0]
+        return c.confidence if c.class_name == "anomalous" else 1.0 - c.confidence
+
+    async def wait_for_bolt(self, poll_s=0.15, quiet=False):
+        """Block until one bolt sits still and fully in view.
+
+        Returns (frame, bolt, t_first_seen). t_first_seen is the first frame
+        in which any bolt appeared - the judges' "item entering view".
+        """
+        t_first, prev, stable = None, None, 0
+        last_msg = 0.0
+        while True:
+            frame = await self.frame()
+            bolts, big, _ = find_bolts(frame)
+            if bolts and t_first is None:
+                t_first = now()
+            ok = bolts and not big and not bolts[0]["touches_edge"]
+            if ok:
+                b = bolts[0]
+                if prev and (abs(b["cx"] - prev["cx"]) < STABLE_PX
+                             and abs(b["cy"] - prev["cy"]) < STABLE_PX
+                             and abs(b["angle_deg"] - prev["angle_deg"]) < STABLE_DEG):
+                    stable += 1
+                else:
+                    stable = 0
+                prev = b
+                if stable >= STABLE_FRAMES - 1:
+                    return frame, b, t_first or now()
+            else:
+                prev, stable = None, 0
+                if not bolts:
+                    t_first = None
+            if not quiet and now() - last_msg > 5:
+                why = "hand/arm in view" if big else ("bolt at crop edge" if bolts else "waiting for a bolt")
+                print(f"  ... {why}")
+                last_msg = now()
+            await asyncio.sleep(poll_s)
+
+    async def pick(self, bolt, t_motion_box):
+        """Pick the bolt seen from home. Returns gripper position (None if unknown)."""
+        x, y = pixel_to_world(bolt["cx"], bolt["cy"])
+        th = gripper_theta(bolt["angle_deg"])
+        if t_motion_box[0] is None:
+            t_motion_box[0] = now()       # first arm motion for this item
+        await self.arm.move_to_position(down_pose(x, y, Z_HOVER, th))
+        await self.arm.move_to_position(down_pose(x, y, Z_PICK, th))
+        await self.gripper.grab()
+        res = await self.gripper.do_command({"get": True})
+        await self.arm.move_to_position(down_pose(x, y, Z_HOVER, th))
+        return res.get("pos")
+
+    async def place(self, decision):
+        await self.go_home()
+        await self.drop_sw[decision].set_position(2)
+        await self.gripper.open()
+        await self.go_home()
+
+
+# -------------------------------------------------------------------- modes --
+async def mode_run(st, items, aligned):
+    logs = ROOT / "logs"
+    logs.mkdir(exist_ok=True)
+    path = logs / f"run_{datetime.now():%Y%m%d_%H%M%S}.csv"
+    cols = ["item", "decision", "confidence", "timestamp", "score",
+            "decided_at", "first_motion_at", "latency_ms", "pick_tries", "result", "note"]
+    f = path.open("w", newline="")
+    w = csv.DictWriter(f, fieldnames=cols)
+    w.writeheader()
+    f.flush()
+    print(f"log: {path}")
+    print(f"thresholds: good < {THRESH_GOOD} <= hold < {THRESH_BAD} <= reject"
+          f"   model input: {'aligned crop' if aligned else 'raw crop'}")
+
+    await st.gripper.open()
+    await st.go_home()
+    try:
+        for n in range(1, items + 1):
+            print(f"\n[item {n}] waiting at home ...")
+            frame, bolt, t_seen = await st.wait_for_bolt()
+            score = await st.score(frame, bolt, aligned)
+            decision = decide(score)
+            t_dec = now()
+            row = {"item": n, "decision": decision,
+                   "confidence": round(decision_confidence(decision, score), 3),
+                   "timestamp": iso(t_seen), "score": round(score, 4),
+                   "decided_at": iso(t_dec), "first_motion_at": "",
+                   "latency_ms": "", "pick_tries": 0, "result": "", "note": ""}
+            print(f"[item {n}] score {score:.3f} -> {decision.upper()}"
+                  f" (conf {row['confidence']})")
+
+            t_motion = [None]
+            held = False
+            for attempt in range(1, MAX_PICK_TRIES + 1):
+                row["pick_tries"] = attempt
+                pos = await st.pick(bolt, t_motion)
+                held = pos is None or pos > GRIP_MISS_POS
+                if held:
+                    break
+                print(f"[item {n}] missed (gripper pos {pos}); re-locating")
+                await st.gripper.open()
+                await st.go_home()
+                frame, bolt, _ = await st.wait_for_bolt(quiet=True)
+                row["note"] = "recovered: re-located after miss"
+
+            row["first_motion_at"] = iso(t_motion[0])
+            row["latency_ms"] = int((t_motion[0] - t_seen) * 1000)
+            if held:
+                await st.place(decision)
+                row["result"] = f"placed in {DROPS[decision]}"
+            else:
+                await st.gripper.open()
+                await st.go_home()
+                row["result"] = "pick failed"
+            w.writerow(row)
+            f.flush()
+            print(f"[item {n}] {row['result']}   latency {row['latency_ms']} ms")
+    finally:
+        f.close()
+        print(f"\nlog saved: {path}")
+
+
+async def mode_score(st, aligned):
+    out = ROOT / "logs"
+    out.mkdir(exist_ok=True)
+    while True:
+        await asyncio.to_thread(input, "\nplace a bolt, press Enter to score (Ctrl+C to quit) ")
+        frame, bolt, _ = await st.wait_for_bolt(quiet=True)
+        s = await st.score(frame, bolt, aligned)
+        x, y = pixel_to_world(bolt["cx"], bolt["cy"])
+        stamp = f"{datetime.now():%H%M%S}"
+        cv2.imwrite(str(out / f"score_{stamp}_{s:.3f}.jpg"), align_bolt(frame, bolt))
+        print(f"score {s:.3f} -> {decide(s).upper()}   at x {x:.0f} y {y:.0f} mm,"
+              f" angle {bolt['angle_deg']:.0f} deg, theta {gripper_theta(bolt['angle_deg']):.0f}")
+
+
+async def mode_capture(st, label):
+    out = ROOT / "data" / label
+    out.mkdir(parents=True, exist_ok=True)
+    n = len(list(out.glob("*.jpg")))
+    print(f"saving aligned crops to {out}  ({n} already there)")
+    print("place a bolt, take your hand away, press Enter. Type q + Enter to stop.")
+    while True:
+        if (await asyncio.to_thread(input, f"[{label} #{n + 1}] ")).strip().lower() == "q":
+            break
+        frame, bolt, _ = await st.wait_for_bolt(quiet=True)
+        name = f"{label}_{datetime.now():%H%M%S_%f}.jpg"
+        cv2.imwrite(str(out / name), align_bolt(frame, bolt))
+        n += 1
+        print(f"  saved {name}")
+    print(f"{n} images in {out}")
+
+
+async def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("mode", choices=["run", "score", "capture", "home"])
+    ap.add_argument("--items", type=int, default=6)
+    ap.add_argument("--aligned", action="store_true",
+                    help="send aligned bolt crops to the model (for model v2+)")
+    ap.add_argument("--label", choices=["normal", "anomalous"])
+    a = ap.parse_args()
+
+    opts = RobotClient.Options.with_api_key(
+        api_key=os.environ["VIAM_API_KEY"], api_key_id=os.environ["VIAM_API_KEY_ID"])
+    robot = await RobotClient.at_address(ADDRESS, opts)
+    try:
+        st = Station(robot)
+        if a.mode == "run":
+            await mode_run(st, a.items, a.aligned)
+        elif a.mode == "score":
+            await mode_score(st, a.aligned)
+        elif a.mode == "capture":
+            if not a.label:
+                sys.exit("capture needs --label normal or --label anomalous")
+            await mode_capture(st, a.label)
+        elif a.mode == "home":
+            await st.go_home()
+    finally:
+        await robot.close()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\nstopped")
