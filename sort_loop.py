@@ -9,6 +9,8 @@ Modes
     python sort_loop.py score                         score whatever is on the sheet, no motion
     python sort_loop.py capture --label normal        save aligned training crops, no motion
     python sort_loop.py home                          send the arm home
+    python sort_loop.py calibrate                     robot-held teach points -> new pixel map
+    python sort_loop.py check                         hover over a bolt without grabbing
 
 Needs env vars VIAM_API_KEY and VIAM_API_KEY_ID (machine's CONNECT tab).
 """
@@ -298,13 +300,82 @@ async def mode_capture(st, label):
     print(f"{n} images in {out}")
 
 
+async def mode_calibrate(st, spread_mm):
+    """Robot-held teach points: exact pixel <-> arm pairs, no teleop tilt.
+
+    The arm goes vertical (theta 0) to 5 spots, fingertips just above the
+    sheet. You centre a SMALL bolt between the open fingers, press Enter; the
+    arm lifts straight up, goes home, and the camera finds the bolt.
+    """
+    cx, cy = pixel_to_world(240, 240)            # centre of the crop, current map
+    spots = [(0, 0), (spread_mm, spread_mm), (spread_mm, -spread_mm),
+             (-spread_mm, spread_mm), (-spread_mm, -spread_mm)]
+    z_place = Z_PICK + 5                          # fingertips a few mm above the sheet
+    pairs = []
+    await st.gripper.open()
+    for i, (dx, dy) in enumerate(spots, 1):
+        x, y = cx + dx, cy + dy
+        await st.go_home()
+        print(f"\n[point {i}/5] moving above x {x:.0f}, y {y:.0f} ... hand on the E-stop")
+        await st.arm.move_to_position(down_pose(x, y, Z_HOVER, 0.0))
+        await st.arm.move_to_position(down_pose(x, y, z_place, 0.0))
+        await asyncio.to_thread(
+            input, "  place a SMALL bolt centred between the open fingers, across them, "
+                   "hand away, press Enter ")
+        await st.arm.move_to_position(down_pose(x, y, Z_HOVER, 0.0))
+        await st.go_home()
+        frame, bolt, _ = await st.wait_for_bolt(quiet=True)
+        pairs.append(((bolt["cx"], bolt["cy"]), (x, y)))
+        print(f"  pixel ({bolt['cx']:.1f}, {bolt['cy']:.1f})  <->  arm ({x:.1f}, {y:.1f})")
+        await asyncio.to_thread(input, "  remove the bolt, press Enter ")
+
+    P = np.array([[u, v, 1.0] for (u, v), _ in pairs])
+    W = np.array([w for _, w in pairs])
+    A_new = np.linalg.lstsq(P, W, rcond=None)[0]
+    res = np.linalg.norm(P @ A_new - W, axis=1)
+    print("\nresiduals (mm):", " ".join(f"{r:.1f}" for r in res))
+    print(f"scale mm/px: {np.linalg.norm(A_new[:2], axis=1).round(3)}")
+    cal = ROOT / "calibration"
+    (cal / "robot_teach_points.json").write_text(json.dumps(
+        [{"px": list(p), "arm_xy": list(w)} for p, w in pairs], indent=1))
+    if res.max() > 8:
+        print("a residual is over 8 mm - a bolt was probably not centred; NOT saving the map")
+        return
+    (cal / "pixel_to_world.json").write_text(json.dumps(
+        {"A": A_new.tolist(),
+         "note": "[u,v,1] @ A -> [x_mm,y_mm]; robot-held teach points, theta 0, "
+                 f"{datetime.now():%Y-%m-%d %H:%M}"}, indent=1))
+    pick = dict(PICK)
+    pick["xy_offset_mm"] = [0.0, 0.0]     # the map is now exact; no hand correction
+    (cal / "pick_params.json").write_text(json.dumps(pick, indent=1))
+    print("saved calibration/pixel_to_world.json; xy_offset reset to 0. Restart the script to use it.")
+
+
+async def mode_check(st):
+    """Hover just above the bolt, no grab - to eyeball the aim."""
+    await st.gripper.open()
+    while True:
+        await st.go_home()
+        await asyncio.to_thread(input, "\nplace a bolt, press Enter (Ctrl+C to quit) ")
+        frame, bolt, _ = await st.wait_for_bolt(quiet=True)
+        x, y = pixel_to_world(bolt["cx"], bolt["cy"])
+        th = gripper_theta(bolt["angle_deg"])
+        print(f"  aiming at x {x:.0f} y {y:.0f}, theta {th:.0f}")
+        await st.arm.move_to_position(down_pose(x, y, Z_HOVER, th))
+        await st.arm.move_to_position(down_pose(x, y, Z_PICK + 15, th))
+        await asyncio.to_thread(input, "  look: is the bolt centred between the fingers? Enter to go home ")
+        await st.arm.move_to_position(down_pose(x, y, Z_HOVER, th))
+
+
 async def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["run", "score", "capture", "home"])
+    ap.add_argument("mode", choices=["run", "score", "capture", "home", "calibrate", "check"])
     ap.add_argument("--items", type=int, default=6)
     ap.add_argument("--raw", action="store_true",
                     help="send the raw crop instead of the aligned bolt (model v1 only)")
     ap.add_argument("--label", choices=["normal", "anomalous"])
+    ap.add_argument("--spread", type=float, default=50.0,
+                    help="calibrate: mm from the centre to each corner point")
     a = ap.parse_args()
 
     opts = RobotClient.Options.with_api_key(
@@ -322,6 +393,10 @@ async def main():
             await mode_capture(st, a.label)
         elif a.mode == "home":
             await st.go_home()
+        elif a.mode == "calibrate":
+            await mode_calibrate(st, a.spread)
+        elif a.mode == "check":
+            await mode_check(st)
     finally:
         await robot.close()
 
