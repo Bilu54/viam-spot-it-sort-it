@@ -80,3 +80,24 @@ Model v2 (aligned crops) is the default. `--raw` sends the unaligned crop, for m
 
 \*v2's training AUROC is not meaningful: with only ~8 held-out normals the exported, normalised
 scores saturate in the job's own test. Live scoring on the station is what counts.
+
+## Device placement (measured on armfarm10, 13 Nov 18:45)
+
+Same model (v2 PatchCore, 256×256), `ov-diag` `benchmark`, batch 1:
+
+| Device | Mean | p99 | Throughput | Notes |
+|---|---|---|---|---|
+| **Arc B390 iGPU (f32)** | **14.8 ms** | **14.9 ms** | **68 fps** | Chosen. f32 required: at f16 the anomaly map comes back all zeros |
+| Core Ultra X7 358H CPU | 35.9 ms | 42.3 ms | 28 fps | 2.4× slower, more jitter |
+| AI Boost NPU | 34.2 ms | 36.6 ms | 29 fps | Compiled for this export (the handout says the reference PatchCore did not); 2.3× slower than the GPU, FP16/INT8 only |
+
+Live service stats on the GPU: 169 calls, 0 errors. Inference is about 15 ms of the ~0.8 s from
+"bolt appears" to "arm moves"; the rest is waiting for the bolt to sit still, two frames, and the network.
+
+## What failed, and what we changed
+
+1. **Reference model** (`fastener-patchcore`) scored everything 1.0: trained on another station.
+2. **v1 model** confused position with defects: it saw the whole crop, so edge shadows and glare looked anomalous. Fix: **locate → align → inspect**.
+3. **v2 training AUROC 0.50** looked like failure; live scoring showed a clean gap. Lesson: test on the robot, not only the metric.
+4. **Small bolts missed.** First cause: teleop teach points carried 3–6° gripper tilt (10–18 mm error); fixed with robot-held calibration (≤3 mm). Second cause: the gripper's fingertips **drop ~9 mm while closing** (paper tests: open tips touch at z 163, closed at z 172), so a "just above the sheet" pick drove the fingers into it. Pick height set from the closed geometry: z 175.
+5. **Org-wide tag accident:** a bash multi-line command pasted into PowerShell ran without filters. Lesson: one-line commands, and scope every bulk operation to machine and time.
