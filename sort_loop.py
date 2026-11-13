@@ -53,6 +53,11 @@ HOME, DROPS = "home-pose", {"good": "drop-good", "reject": "drop-reject", "hold"
 THRESH_GOOD = 0.60         # score below this  -> good bin
 THRESH_BAD = 0.70          # score at/above    -> reject bin; in between -> hold
 
+# A bolt standing on its head looks nearly round from above (lying bolts are
+# >= ~2.2 long-to-wide). Its shaft is hidden from the top camera, so the model
+# cannot inspect it: send it to hold for a human instead of guessing.
+STANDING_RATIO = 1.6
+
 # Pick geometry (arm base frame, mm). Wrist flange heights, gripper pointing down.
 Z_HOVER = 290.0
 # Paper tests at x 465 y 20, 13 Nov:
@@ -104,6 +109,10 @@ def gripper_theta(image_angle_deg):
     while t >= 90.0:
         t -= 180.0
     return t
+
+
+def is_standing(bolt):
+    return bolt["length_px"] / max(bolt["width_px"], 1.0) < STANDING_RATIO
 
 
 def decide(score):
@@ -236,15 +245,19 @@ async def mode_run(st, items, aligned):
             print(f"\n[item {n}] waiting at home ...")
             frame, bolt, t_seen = await st.wait_for_bolt()
             score = await st.score(frame, bolt, aligned)
-            decision = decide(score)
+            standing = is_standing(bolt)
+            decision = "hold" if standing else decide(score)
             t_dec = now()
             row = {"item": n, "decision": decision,
                    "confidence": round(decision_confidence(decision, score), 3),
                    "timestamp": iso(t_seen), "score": round(score, 4),
                    "decided_at": iso(t_dec), "first_motion_at": "",
-                   "latency_ms": "", "pick_tries": 0, "result": "", "note": ""}
+                   "latency_ms": "", "pick_tries": 0, "result": "",
+                   "note": "standing upright: shaft hidden from top camera" if standing else ""}
+            if standing:
+                row["confidence"] = 1.0   # certain it cannot be inspected from above
             print(f"[item {n}] score {score:.3f} -> {decision.upper()}"
-                  f" (conf {row['confidence']})")
+                  f" (conf {row['confidence']})" + ("  [STANDING]" if standing else ""))
 
             t_motion = [None]
             held = False
@@ -287,7 +300,8 @@ async def mode_score(st, aligned):
         x, y = pixel_to_world(bolt["cx"], bolt["cy"])
         stamp = f"{datetime.now():%H%M%S}"
         cv2.imwrite(str(out / f"score_{stamp}_{s:.3f}.jpg"), align_bolt(frame, bolt))
-        print(f"score {s:.3f} -> {decide(s).upper()}   at x {x:.0f} y {y:.0f} mm,"
+        d = "HOLD [STANDING]" if is_standing(bolt) else decide(s).upper()
+        print(f"score {s:.3f} -> {d}   ratio {bolt['length_px'] / max(bolt['width_px'], 1):.1f}   at x {x:.0f} y {y:.0f} mm,"
               f" angle {bolt['angle_deg']:.0f} deg, theta {gripper_theta(bolt['angle_deg']):.0f}")
 
 
