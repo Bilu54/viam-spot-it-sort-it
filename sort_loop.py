@@ -55,7 +55,10 @@ THRESH_BAD = 0.70          # score at/above    -> reject bin; in between -> hold
 
 # Pick geometry (arm base frame, mm). Wrist flange heights, gripper pointing down.
 Z_HOVER = 290.0
-Z_PICK = 178.0
+# 13 Nov 17:41: at flange z 183 the fingertips measured 20 mm above the sheet,
+# so the sheet is at ~163. Pick with tips ~4 mm above it. (178 only worked on
+# big bolts, by catching the head; it was too high for small ones.)
+Z_PICK = 167.0
 GRIP_MISS_POS = 40         # gripper reports 0 (shut) .. 840 (open); below this = nothing held
 MAX_PICK_TRIES = 3
 
@@ -310,7 +313,7 @@ async def mode_calibrate(st, spread_mm):
     cx, cy = pixel_to_world(240, 240)            # centre of the crop, current map
     spots = [(0, 0), (spread_mm, spread_mm), (spread_mm, -spread_mm),
              (-spread_mm, spread_mm), (-spread_mm, -spread_mm)]
-    z_place = Z_PICK + 5                          # fingertips a few mm above the sheet
+    z_place = Z_PICK + 8                          # fingertips ~12 mm above the sheet
     pairs = []
     await st.gripper.open()
     for i, (dx, dy) in enumerate(spots, 1):
