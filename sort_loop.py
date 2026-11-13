@@ -55,10 +55,14 @@ THRESH_BAD = 0.70          # score at/above    -> reject bin; in between -> hold
 
 # Pick geometry (arm base frame, mm). Wrist flange heights, gripper pointing down.
 Z_HOVER = 290.0
-# 13 Nov 18:02, paper test at x 465 y 20: tips 4 mm above the sheet at z 167,
-# so the sheet is at ~163. Pick with tips ~2 mm up so the finger pads, not just
-# the tip edges, close on small bolts (6-8 mm thick).
-Z_PICK = 165.0
+# Paper tests at x 465 y 20, 13 Nov:
+#   fingers OPEN   -> tips touch the sheet at z ~163
+#   fingers CLOSED -> tips touch the sheet at z ~172
+# The UFactory gripper is a linkage: fingertips swing ~9 mm DOWN as they close.
+# Picking at 165-167 (open tips just above the sheet) drove the closing fingers
+# into the sheet. At 175 the open tips are ~12 mm up and, closed on a 6-12 mm
+# bolt, end ~2-4 mm above the sheet - low on the bolt, clear of the sheet.
+Z_PICK = 175.0
 GRIP_MISS_POS = 20         # gripper reports 0 (shut) .. 840 (open); below this = nothing held
                            # (~10 units per mm of opening; a 5 mm bolt reads ~50)
 MAX_PICK_TRIES = 3
