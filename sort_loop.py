@@ -55,11 +55,12 @@ THRESH_BAD = 0.70          # score at/above    -> reject bin; in between -> hold
 
 # Pick geometry (arm base frame, mm). Wrist flange heights, gripper pointing down.
 Z_HOVER = 290.0
-# 13 Nov 17:41: at flange z 183 the fingertips measured 20 mm above the sheet,
-# so the sheet is at ~163. Pick with tips ~4 mm above it. (178 only worked on
-# big bolts, by catching the head; it was too high for small ones.)
-Z_PICK = 167.0
-GRIP_MISS_POS = 40         # gripper reports 0 (shut) .. 840 (open); below this = nothing held
+# 13 Nov 18:02, paper test at x 465 y 20: tips 4 mm above the sheet at z 167,
+# so the sheet is at ~163. Pick with tips ~2 mm up so the finger pads, not just
+# the tip edges, close on small bolts (6-8 mm thick).
+Z_PICK = 165.0
+GRIP_MISS_POS = 20         # gripper reports 0 (shut) .. 840 (open); below this = nothing held
+                           # (~10 units per mm of opening; a 5 mm bolt reads ~50)
 MAX_PICK_TRIES = 3
 
 # Item arrival: a bolt must sit still for this many frames before we act.
