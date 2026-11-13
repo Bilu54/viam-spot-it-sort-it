@@ -11,7 +11,7 @@ in the **good**, **reject** or **hold** bin, and logs every decision.
 ```
 home pose ─► wrist camera (train-cam crop) ─► find bolt (colour mask)
           ─► anomaly score (PatchCore, OpenVINO, Arc GPU f32)
-          ─► decide: good < 0.88 ≤ hold < 0.97 ≤ reject  ─► LOG LINE
+          ─► decide: good < 0.60 ≤ hold < 0.70 ≤ reject  ─► LOG LINE
           ─► pixel→arm XY (4-point calibration) + wrist angle (image angle − 90°)
           ─► hover 290 mm ─► down 178 mm ─► grab ─► check gripper pos (miss → re-locate, retry)
           ─► home ─► drop-<bin> ─► open ─► home
@@ -50,7 +50,7 @@ python sort_loop.py capture --label anomalous
 python upload_dataset.py --dataset-id <ID>     # upload crops tagged for training
 ```
 
-Add `--aligned` to `run` and `score` once a model trained on aligned crops is deployed.
+Model v2 (aligned crops) is the default. `--raw` sends the unaligned crop, for model v1 only.
 
 ## Files
 
@@ -69,3 +69,14 @@ Add `--aligned` to `run` and `score` once a model trained on aligned crops is de
 `train-cam` (crop of `cam`), `zone-cam` (crop of `overview-cam`), `ov-diag`, `ov-anomaly`
 (`viam:openvino:mlmodel`, GPU, f32), `anomaly` (`viam-labs:anomalib:vision`), switches
 `home-pose`, `drop-good`, `drop-reject`, `drop-hold` (`erh:vmodutils:arm-position-saver`).
+
+## Model history
+
+| Version | Input | Data | Training AUROC / F1 | Live result (10 bolts) |
+|---|---|---|---|---|
+| reference `fastener-patchcore` | raw crop | another station | n/a | everything 1.0: wrong station, light, pose |
+| v1 | raw 480 px crop | 117 normal / 90 anomalous, timed burst | 0.915 / 0.945 | overlap: good 0.51 to 0.98, taped 0.60 to 1.00; edge bolts score high |
+| v2 | **aligned** bolt crop | 38 normal / 16 anomalous, one shot per Enter | 0.50 / 0.84* | **clean gap**: good 0.10 to 0.49, taped 0.74 to 1.00 |
+
+\*v2's training AUROC is not meaningful: with only ~8 held-out normals the exported, normalised
+scores saturate in the job's own test. Live scoring on the station is what counts.

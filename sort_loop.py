@@ -5,8 +5,8 @@ One cycle per bolt:
     home -> see bolt -> score (anomaly model) -> decide -> LOG -> pick -> bin -> home
 
 Modes
-    python sort_loop.py run [--items 6] [--aligned]   the judged run
-    python sort_loop.py score [--aligned]             score whatever is on the sheet, no motion
+    python sort_loop.py run [--items 6]               the judged run (model v2, aligned crops)
+    python sort_loop.py score                         score whatever is on the sheet, no motion
     python sort_loop.py capture --label normal        save aligned training crops, no motion
     python sort_loop.py home                          send the arm home
 
@@ -46,9 +46,10 @@ VISION = "anomaly"         # viam-labs:anomalib:vision on ov-anomaly (Arc GPU, f
 HOME, DROPS = "home-pose", {"good": "drop-good", "reject": "drop-reject", "hold": "drop-hold"}
 
 # Decision thresholds on the anomaly score (0 = normal, 1 = anomalous).
-# Measured 13 Nov, model v1: good bolts 0.63-0.85, taped bolt 1.00.
-THRESH_GOOD = 0.88         # score below this  -> good bin
-THRESH_BAD = 0.97          # score at/above    -> reject bin; in between -> hold
+# Measured 13 Nov 17:22, model v2 (aligned crops), 10 bolts across the sheet:
+#   good 0.10 0.27 0.28 0.41 0.49   |   taped 0.74 0.90 1.00 1.00 1.00
+THRESH_GOOD = 0.60         # score below this  -> good bin
+THRESH_BAD = 0.70          # score at/above    -> reject bin; in between -> hold
 
 # Pick geometry (arm base frame, mm). Wrist flange heights, gripper pointing down.
 Z_HOVER = 290.0
@@ -301,8 +302,8 @@ async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["run", "score", "capture", "home"])
     ap.add_argument("--items", type=int, default=6)
-    ap.add_argument("--aligned", action="store_true",
-                    help="send aligned bolt crops to the model (for model v2+)")
+    ap.add_argument("--raw", action="store_true",
+                    help="send the raw crop instead of the aligned bolt (model v1 only)")
     ap.add_argument("--label", choices=["normal", "anomalous"])
     a = ap.parse_args()
 
@@ -312,9 +313,9 @@ async def main():
     try:
         st = Station(robot)
         if a.mode == "run":
-            await mode_run(st, a.items, a.aligned)
+            await mode_run(st, a.items, not a.raw)
         elif a.mode == "score":
-            await mode_score(st, a.aligned)
+            await mode_score(st, not a.raw)
         elif a.mode == "capture":
             if not a.label:
                 sys.exit("capture needs --label normal or --label anomalous")
