@@ -451,7 +451,7 @@ class Station:
             # One depth-only frame: asking for colour + depth, three times in a
             # row, cost 3-5 s of latency (14 Nov). Falls back to the full read.
             t0 = now()
-            frames = [await self.depth_frame()]
+            frames = [await asyncio.wait_for(self.depth_frame(), timeout=2.5)]   # never hang on depth
             self.last_depth_ms = int((now() - t0) * 1000)
             depth = np.stack(frames)               # N x H x W
             mask = np.zeros(frames[0].shape, np.uint8)
@@ -1001,6 +1001,9 @@ async def main():
                                      "calibrate-overhead", "bins"])
     ap.add_argument("--find-bins", action="store_true",
                     help="run: locate the good/reject bins with the overhead camera")
+    ap.add_argument("--depth", action="store_true",
+                    help="use the depth camera to confirm standing bolts (off by default: "
+                         "large depth frames coincided with connection drops on 14 Nov)")
     ap.add_argument("--fast", action="store_true",
                     help="run: carry straight to the bin without passing home first")
     ap.add_argument("--go", action="store_true", help="bins: hover over each located bin")
@@ -1012,6 +1015,8 @@ async def main():
     ap.add_argument("--spread", type=float, default=50.0,
                     help="calibrate: mm from the centre to each corner point")
     a = ap.parse_args()
+    global USE_DEPTH
+    USE_DEPTH = a.depth
 
     opts = RobotClient.Options.with_api_key(
         api_key=os.environ["VIAM_API_KEY"], api_key_id=os.environ["VIAM_API_KEY_ID"])
