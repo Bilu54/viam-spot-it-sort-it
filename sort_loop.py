@@ -114,15 +114,16 @@ STABLE_DEG = 6.0
 # Limits per model version, so switching the model on the machine can never
 # leave the wrong limits in force. Read from the machine at start-up.
 MODEL_LIMITS = {"3": (0.69, 0.73),      # v3: good 0.39-0.67, taped 0.73-1.00
-                "4": (0.59, 0.61)}      # v4: good 0.33-0.66, taped 0.44-0.92 (they cross)
+                "4": (0.59, 0.61),      # v4: good 0.33-0.66, taped 0.44-0.92 (they cross)
+                "4loose": (0.69, 0.73)} # v4, never rejecting a good bolt; misses subtle tape
 
 
 def use_limits_for(version):
     """Set the limits for the model version named on the command line."""
     global THRESH_GOOD, THRESH_BAD
     THRESH_GOOD, THRESH_BAD = MODEL_LIMITS[version]
-    print(f"limits for model v{version}: good < {THRESH_GOOD} <= hold < {THRESH_BAD} <= reject"
-          f"   (the machine must have v{version} loaded)")
+    print(f"limits '{version}': good < {THRESH_GOOD} <= hold < {THRESH_BAD} <= reject"
+          f"   (the machine must have model v{version[0]} loaded)")
 
 
 CAL = json.loads((ROOT / "calibration" / "pixel_to_world.json").read_text())
@@ -1005,7 +1006,7 @@ async def main():
                                      "calibrate-overhead", "bins"])
     ap.add_argument("--find-bins", action="store_true",
                     help="run: locate the good/reject bins with the overhead camera")
-    ap.add_argument("--model", choices=["3", "4"], default="3",
+    ap.add_argument("--model", choices=["3", "4", "4loose"], default="3",
                     help="which model version is loaded on the machine (sets the limits)")
     ap.add_argument("--go", action="store_true", help="bins: hover over each located bin")
     ap.add_argument("--theta", type=float, default=LAY_THETA, help="laytest: finger roll to try")
