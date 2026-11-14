@@ -54,6 +54,7 @@ HOME, DROPS = "home-pose", {"good": "drop-good", "reject": "drop-reject", "hold"
 # (v2 at 17:22: good 0.10-0.49, taped 0.74-1.00)
 THRESH_GOOD = 0.63         # score below this  -> good bin
 THRESH_BAD = 0.70          # score at/above    -> reject bin; in between -> hold
+# v4 (14 Nov, both lighting conditions): good 0.39-0.53, taped 0.79-0.88 -> same limits fit
 
 # Scattered bolts: pick the most isolated one first, and when a neighbour is
 # close, open the fingers only as wide as needed so they don't clip it.
@@ -301,12 +302,13 @@ class Station:
         so the bolt's contour (crop pixels) maps straight into the depth image.
         """
         try:
-            frames = []
-            for _ in range(3):                     # 3 frames: fills depth holes on shiny metal
-                imgs, _ = await self.full_cam.get_images()
-                dep = next(i for i in imgs if "dep" in str(i.mime_type) or i.name == "depth")
-                frames.append(decode_depth(dep))
-            depth = np.stack(frames)               # 3 x H x W
+            # 2 frames fill depth holes on shiny metal; fetched together so the
+            # wait is one frame, not three in a row (14 Nov: 3-8 s latency).
+            got = await asyncio.gather(self.full_cam.get_images(), self.full_cam.get_images())
+            frames = [decode_depth(next(i for i in imgs
+                                        if "dep" in str(i.mime_type) or i.name == "depth"))
+                      for imgs, _ in got]
+            depth = np.stack(frames)               # N x H x W
             mask = np.zeros(frames[0].shape, np.uint8)
             c = bolt["contour"] + np.array([[[CROP_X0, CROP_Y0]]])
             cv2.drawContours(mask, [c], -1, 255, -1)
@@ -358,7 +360,9 @@ class Station:
             bolts, big, _ = find_bolts(frame)
             if big and timeout is not None:
                 t_start = now()          # a hand in view: don't call the sheet empty
-            if bolts and t_first is None:
+            if big:
+                t_first = None           # arm/hand still in view: the station is not looking yet
+            elif bolts and t_first is None:
                 t_first = now()
             b = None if big else choose_bolt(bolts, big, defer)
             if b is not None:
