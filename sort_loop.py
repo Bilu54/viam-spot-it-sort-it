@@ -197,7 +197,15 @@ def choose_bolt(bolts, big, defer=()):
         b["clear_mm"] = clearance_px(b, others) * MM_PER_PX
         b["later"] = is_standing(b) or any(
             abs(b["cx"] - u) < DEFER_PX and abs(b["cy"] - v) < DEFER_PX for u, v in defer)
-    best = max(cands, key=lambda b: (not b["later"], min(b["clear_mm"], 200.0), b["area"]))
+    # Order: long lying bolts first, then stubby ones, then anything already
+    # found to be standing, and the roundest shapes (standing, seen end-on) last.
+    def rank(b):
+        if not b["later"]:
+            return 3
+        if any(abs(b["cx"] - u) < DEFER_PX and abs(b["cy"] - v) < DEFER_PX for u, v in defer):
+            return 0                                   # depth already said: standing
+        return 2 if ratio_of(b) >= 1.5 else 1
+    best = max(cands, key=lambda b: (rank(b), min(b["clear_mm"], 200.0), b["area"]))
     best["last_resort"] = best["later"]
     return best
 
@@ -670,8 +678,9 @@ async def mode_run(st, items, aligned, find=False):
             zp = levels[0]
 
             # Standing, but lying bolts are still on the sheet: leave it for last.
-            if (standing and not bolt.get("last_resort") and bolt.get("n_visible", 1) > 1
-                    and len(defer) < 6):
+            known = any(abs(bolt["cx"] - u) < DEFER_PX and abs(bolt["cy"] - v) < DEFER_PX
+                        for u, v in defer)
+            if standing and not known and bolt.get("n_visible", 1) > 1 and len(defer) < 6:
                 print(f"[item {n}] standing bolt - leaving it until the lying bolts are sorted")
                 defer.append((bolt["cx"], bolt["cy"]))
                 n -= 1
