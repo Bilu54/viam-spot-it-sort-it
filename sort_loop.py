@@ -67,7 +67,13 @@ Z_HOVER = 290.0
 # Picking at 165-167 (open tips just above the sheet) drove the closing fingers
 # into the sheet. At 175 the open tips are ~12 mm up and, closed on a 6-12 mm
 # bolt, end ~2-4 mm above the sheet - low on the bolt, clear of the sheet.
-Z_PICK = 175.0
+Z_PICK = 175.0            # lowest pick (lying bolts); taller items pick higher, see pick_z()
+Z_CLOSED_TOUCH = 172.0    # wrist z at which CLOSED fingertips touch the sheet
+GRIP_FROM_TOP = 15.0      # close the fingers this far below the item's top
+Z_PICK_MAX = 260.0
+
+# train-cam is a crop of cam; its top-left corner in cam's 1280x720 frame.
+CROP_X0, CROP_Y0 = 425, 128
 GRIP_MISS_POS = 20         # gripper reports 0 (shut) .. 840 (open); below this = nothing held
                            # (~10 units per mm of opening; a 5 mm bolt reads ~50)
 MAX_PICK_TRIES = 3
@@ -135,6 +141,28 @@ def decision_confidence(decision, score):
     return 1.0 - abs(score - mid) / half
 
 
+def pick_z(height_mm):
+    """Wrist z that closes the fingertips GRIP_FROM_TOP below the item's top.
+
+    Closed tips sit (z - Z_CLOSED_TOUCH) above the sheet, so for an item of
+    height h we want z = Z_CLOSED_TOUCH + (h - GRIP_FROM_TOP), never lower than
+    Z_PICK (the measured safe height for lying bolts). A tall standing bolt is
+    then gripped near its top, and the gripper's palm never comes down on it.
+    """
+    if height_mm is None:
+        return Z_PICK
+    z = Z_CLOSED_TOUCH + max(2.0, height_mm - GRIP_FROM_TOP)
+    return float(min(max(z, Z_PICK), Z_PICK_MAX))
+
+
+def decode_depth(named_img):
+    """Viam raw depth (image/vnd.viam.dep) -> HxW uint16 array in mm."""
+    d = named_img.data
+    w = int.from_bytes(d[8:16], "big")
+    h = int.from_bytes(d[16:24], "big")
+    return np.frombuffer(d[24:24 + 2 * w * h], dtype=">u2").reshape(h, w).astype(np.float32)
+
+
 def down_pose(x, y, z, theta):
     return Pose(x=x, y=y, z=z, o_x=0, o_y=0, o_z=-1, theta=theta)
 
@@ -146,6 +174,7 @@ class Station:
         self.arm = Arm.from_robot(robot, "arm")
         self.gripper = Gripper.from_robot(robot, "gripper")
         self.cam = Camera.from_robot(robot, CAM)
+        self.full_cam = Camera.from_robot(robot, "cam")   # RealSense colour + aligned depth
         self.vision = VisionClient.from_robot(robot, VISION)
         self.home_sw = Switch.from_robot(robot, HOME)
         self.drop_sw = {k: Switch.from_robot(robot, v) for k, v in DROPS.items()}
@@ -154,6 +183,34 @@ class Station:
         imgs, _ = await self.cam.get_images()
         buf = np.frombuffer(imgs[0].data, np.uint8)
         return cv2.imdecode(buf, cv2.IMREAD_COLOR)
+
+    async def bolt_height(self, bolt):
+        """Item height above the sheet from RealSense depth, in mm (None if unavailable).
+
+        At home the camera looks straight down, so height = depth of the sheet
+        around the item - depth of the item's top. Depth is aligned to colour,
+        so the bolt's contour (crop pixels) maps straight into the depth image.
+        """
+        try:
+            imgs, _ = await self.full_cam.get_images()
+            dep = next(i for i in imgs if "dep" in str(i.mime_type) or i.name == "depth")
+            depth = decode_depth(dep)
+            mask = np.zeros(depth.shape, np.uint8)
+            c = bolt["contour"] + np.array([[[CROP_X0, CROP_Y0]]])
+            cv2.drawContours(mask, [c], -1, 255, -1)
+            inner = cv2.erode(mask, np.ones((5, 5), np.uint8))   # skip edge pixels
+            near = cv2.dilate(mask, np.ones((17, 17), np.uint8))
+            far = cv2.dilate(mask, np.ones((61, 61), np.uint8))
+            ring = (far > 0) & (near == 0)
+            top = depth[(inner > 0) & (depth > 0)]
+            table = depth[ring & (depth > 0)]
+            if top.size < 10 or table.size < 50:
+                return None
+            h = float(np.median(table) - np.percentile(top, 10))
+            return max(0.0, min(h, 150.0))
+        except Exception as e:  # depth is a refinement; never block a pick on it
+            print(f"  (depth unavailable: {e})")
+            return None
 
     async def go_home(self):
         await self.home_sw.set_position(2)
@@ -203,14 +260,14 @@ class Station:
                 last_msg = now()
             await asyncio.sleep(poll_s)
 
-    async def pick(self, bolt, t_motion_box):
+    async def pick(self, bolt, t_motion_box, z_pick=Z_PICK):
         """Pick the bolt seen from home. Returns gripper position (None if unknown)."""
         x, y = pixel_to_world(bolt["cx"], bolt["cy"])
         th = gripper_theta(bolt["angle_deg"])
         if t_motion_box[0] is None:
             t_motion_box[0] = now()       # first arm motion for this item
         await self.arm.move_to_position(down_pose(x, y, Z_HOVER, th))
-        await self.arm.move_to_position(down_pose(x, y, Z_PICK, th))
+        await self.arm.move_to_position(down_pose(x, y, z_pick, th))
         await self.gripper.grab()
         res = await self.gripper.do_command({"get": True})
         await self.arm.move_to_position(down_pose(x, y, Z_HOVER, th))
@@ -228,7 +285,7 @@ async def mode_run(st, items, aligned):
     logs = ROOT / "logs"
     logs.mkdir(exist_ok=True)
     path = logs / f"run_{datetime.now():%Y%m%d_%H%M%S}.csv"
-    cols = ["item", "decision", "confidence", "timestamp", "score",
+    cols = ["item", "decision", "confidence", "timestamp", "score", "height_mm", "pick_z",
             "decided_at", "first_motion_at", "latency_ms", "pick_tries", "result", "note"]
     f = path.open("w", newline="")
     w = csv.DictWriter(f, fieldnames=cols)
@@ -245,25 +302,29 @@ async def mode_run(st, items, aligned):
             print(f"\n[item {n}] waiting at home ...")
             frame, bolt, t_seen = await st.wait_for_bolt()
             score = await st.score(frame, bolt, aligned)
+            height = await st.bolt_height(bolt)
+            zp = pick_z(height)
             standing = is_standing(bolt)
             decision = "hold" if standing else decide(score)
             t_dec = now()
             row = {"item": n, "decision": decision,
                    "confidence": round(decision_confidence(decision, score), 3),
                    "timestamp": iso(t_seen), "score": round(score, 4),
+                   "height_mm": "" if height is None else round(height, 1), "pick_z": round(zp, 1),
                    "decided_at": iso(t_dec), "first_motion_at": "",
                    "latency_ms": "", "pick_tries": 0, "result": "",
                    "note": "standing upright: shaft hidden from top camera" if standing else ""}
             if standing:
                 row["confidence"] = 1.0   # certain it cannot be inspected from above
             print(f"[item {n}] score {score:.3f} -> {decision.upper()}"
-                  f" (conf {row['confidence']})" + ("  [STANDING]" if standing else ""))
+                  f" (conf {row['confidence']})" + ("  [STANDING]" if standing else "")
+                  + f"   height {row['height_mm']} mm -> pick z {zp:.0f}")
 
             t_motion = [None]
             held = False
             for attempt in range(1, MAX_PICK_TRIES + 1):
                 row["pick_tries"] = attempt
-                pos = await st.pick(bolt, t_motion)
+                pos = await st.pick(bolt, t_motion, zp)
                 held = pos is None or pos > GRIP_MISS_POS
                 if held:
                     break
@@ -271,7 +332,8 @@ async def mode_run(st, items, aligned):
                 await st.gripper.open()
                 await st.go_home()
                 frame, bolt, _ = await st.wait_for_bolt(quiet=True)
-                row["note"] = "recovered: re-located after miss"
+                zp = pick_z(await st.bolt_height(bolt))
+                row["note"] = (row["note"] + "; " if row["note"] else "") + "recovered: re-located after miss"
 
             row["first_motion_at"] = iso(t_motion[0])
             row["latency_ms"] = int((t_motion[0] - t_seen) * 1000)
@@ -301,6 +363,8 @@ async def mode_score(st, aligned):
         stamp = f"{datetime.now():%H%M%S}"
         cv2.imwrite(str(out / f"score_{stamp}_{s:.3f}.jpg"), align_bolt(frame, bolt))
         d = "HOLD [STANDING]" if is_standing(bolt) else decide(s).upper()
+        hgt = await st.bolt_height(bolt)
+        print(f"  height {hgt if hgt is None else round(hgt, 1)} mm -> pick z {pick_z(hgt):.0f}")
         print(f"score {s:.3f} -> {d}   ratio {bolt['length_px'] / max(bolt['width_px'], 1):.1f}   at x {x:.0f} y {y:.0f} mm,"
               f" angle {bolt['angle_deg']:.0f} deg, theta {gripper_theta(bolt['angle_deg']):.0f}")
 
@@ -382,9 +446,10 @@ async def mode_check(st):
         frame, bolt, _ = await st.wait_for_bolt(quiet=True)
         x, y = pixel_to_world(bolt["cx"], bolt["cy"])
         th = gripper_theta(bolt["angle_deg"])
-        print(f"  aiming at x {x:.0f} y {y:.0f}, theta {th:.0f}")
+        zp = pick_z(await st.bolt_height(bolt))
+        print(f"  aiming at x {x:.0f} y {y:.0f}, theta {th:.0f}, would pick at z {zp:.0f}")
         await st.arm.move_to_position(down_pose(x, y, Z_HOVER, th))
-        await st.arm.move_to_position(down_pose(x, y, Z_PICK + 15, th))
+        await st.arm.move_to_position(down_pose(x, y, zp + 15, th))
         await asyncio.to_thread(input, "  look: is the bolt centred between the fingers? Enter to go home ")
         await st.arm.move_to_position(down_pose(x, y, Z_HOVER, th))
 
