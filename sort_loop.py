@@ -11,6 +11,7 @@ Modes
     python sort_loop.py home                          send the arm home
     python sort_loop.py calibrate                     robot-held teach points -> new pixel map
     python sort_loop.py check                         hover over a bolt without grabbing
+    python sort_loop.py laytest [--theta 0]           step through the lay-down move, no bolt
 
 Needs env vars VIAM_API_KEY and VIAM_API_KEY_ID (machine's CONNECT tab).
 """
@@ -228,6 +229,38 @@ def down_pose(x, y, z, theta):
     return Pose(x=x, y=y, z=z, o_x=0, o_y=0, o_z=-1, theta=theta)
 
 
+# Standing bolts, day 2: instead of sending them to hold unseen, lay them down
+# on a free part of the sheet and let the normal loop inspect the shaft.
+# The bolt is held by its tip, pointing down. We tilt the gripper so the bolt
+# leans LAY_TILT_DEG from vertical with its lower end just above the sheet,
+# open the fingers a little, and it falls flat.
+TOOL_LEN = Z_CLOSED_TOUCH   # wrist -> closed fingertips (the sheet is at z ~ 0)
+LAY_TILT_DEG = 55.0         # lean from vertical; the tool points away from the arm base (+x)
+LAY_THETA = 0.0             # finger roll in the tilted pose - set from `laytest`
+LAY_CLEAR_MM = 15.0         # bolt's lower end this far above the sheet at release
+LAY_APPROACH_MM = 70.0      # come in this much higher first, then straight down
+LAY_OPEN_STEPS = 200        # open only ~20 mm so a finger cannot swing into the sheet
+LAY_MIN_FREE_MM = 35.0      # need an empty circle this big to lay a bolt down
+LAY_MAX_PER_RUN = 4
+
+
+def tilt_pose(px, py, pz, reach, tilt_deg=LAY_TILT_DEG, theta=LAY_THETA):
+    """Wrist pose that puts the point `reach` mm along the tool axis at (px, py, pz)."""
+    t = np.radians(tilt_deg)
+    dx, dz = float(np.sin(t)), float(-np.cos(t))
+    return Pose(x=px - reach * dx, y=py, z=pz - reach * dz, o_x=dx, o_y=0, o_z=dz, theta=theta)
+
+
+def free_spot(frame):
+    """Emptiest place on the sheet: (u, v, radius_mm of the empty circle around it)."""
+    _, _, mask = find_bolts(frame)
+    free = (mask == 0).astype(np.uint8)
+    free[0, :] = free[-1, :] = free[:, 0] = free[:, -1] = 0     # sheet edges count as occupied
+    dist = cv2.distanceTransform(free, cv2.DIST_L2, 5)
+    v, u = np.unravel_index(int(dist.argmax()), dist.shape)
+    return float(u), float(v), float(dist[v, u]) * MM_PER_PX
+
+
 # ------------------------------------------------------------- the station --
 class Station:
     def __init__(self, robot):
@@ -371,6 +404,37 @@ class Station:
         await self.go_home()
         return held
 
+    async def lay_down(self, u, v, z_grip, pause=None, theta=LAY_THETA):
+        """Lay the held (tip-gripped, hanging) bolt flat at pixel (u, v). False if it was lost."""
+        x, y = pixel_to_world(u, v)
+        below = max(5.0, z_grip - Z_CLOSED_TOUCH) + 5.0     # bolt length under the fingertips
+        reach = TOOL_LEN + below
+        bx = x + 12.0                                       # bolt ends up centred on (x, y)
+        high = tilt_pose(bx, y, LAY_CLEAR_MM + LAY_APPROACH_MM, reach, theta=theta)
+        low = tilt_pose(bx, y, LAY_CLEAR_MM, reach, theta=theta)
+        t = np.radians(LAY_TILT_DEG)
+        back = Pose(x=low.x - 50 * np.sin(t), y=y, z=low.z + 50 * np.cos(t),
+                    o_x=low.o_x, o_y=0, o_z=low.o_z, theta=theta)
+        await self.arm.move_to_position(high)
+        if pause:
+            await pause(f"tilted, high (wrist z {high.z:.0f}). Next: straight down to wrist z {low.z:.0f}")
+        await self.arm.move_to_position(low)
+        if pause:
+            await pause("at release height. Next: fingers open ~20 mm")
+        held = await self.still_holding() if pause is None else True
+        try:
+            pos = (await self.gripper.do_command({"get": True})).get("pos") or 0
+            await self.gripper.do_command({"set": int(min(840, pos + LAY_OPEN_STEPS))})
+        except Exception as e:
+            print(f"  (partial open failed: {e})")
+        await asyncio.sleep(0.4)
+        if pause:
+            await pause("opened. Next: back away along the tool, then home")
+        await self.arm.move_to_position(back)
+        await self.go_home()
+        await self.gripper.open()
+        return held
+
 
 # -------------------------------------------------------------------- modes --
 async def mode_run(st, items, aligned):
@@ -391,6 +455,8 @@ async def mode_run(st, items, aligned):
     await st.go_home()
     t_run = now()
     n = 0
+    lays = 0                 # lay-downs done this run
+    just_laid = False        # the bolt we are about to see was standing a moment ago
     try:
         while True:
             rescan = n >= items
@@ -423,9 +489,40 @@ async def mode_run(st, items, aligned):
                 standing = standing_by_depth = True
             levels = standing_levels(height) if standing else [Z_PICK]
             zp = levels[0]
+
+            # Standing bolt: lay it down and inspect it properly on the next pass.
+            # (Not if we just tried that, or there is no room - then it goes to hold.)
+            if standing and not just_laid and lays < LAY_MAX_PER_RUN:
+                fu, fv, free_mm = free_spot(frame)
+                if free_mm >= LAY_MIN_FREE_MM:
+                    print(f"[item {n}] STANDING - laying it down to inspect the shaft")
+                    got, z_used = False, zp
+                    for z_used in levels:
+                        pos = await st.pick(bolt, [None], z_used)
+                        got = pos is None or pos > GRIP_MISS_POS
+                        if got:
+                            break
+                        await st.gripper.open()
+                    if got:
+                        ok = await st.lay_down(fu, fv, z_used)
+                        print(f"[item {n}] " + ("laid down - re-inspecting" if ok
+                                                else "lost it while laying down - re-scanning"))
+                    else:
+                        print(f"[item {n}] could not grip the standing bolt - re-scanning")
+                        await st.go_home()
+                    lays += 1
+                    just_laid = True
+                    n -= 1          # same item: it gets its number and log row once inspected
+                    continue
+                print(f"[item {n}] standing, but only {free_mm:.0f} mm free on the sheet -> hold")
+
             decision = "hold" if standing else decide(score)
             t_dec = now()
             notes = []
+            if just_laid:
+                notes.append("was standing: laid down, then inspected" if not standing
+                             else "still standing after a lay-down attempt")
+            just_laid = False
             if standing:
                 notes.append("standing upright" + (" (by depth height)" if standing_by_depth else "")
                              + ": shaft hidden from top camera")
@@ -594,9 +691,22 @@ async def mode_check(st):
         await st.arm.move_to_position(down_pose(x, y, Z_HOVER, th))
 
 
+async def mode_laytest(st, theta):
+    """Step through the lay-down move with EMPTY, closed fingers, pausing at each stage."""
+    async def pause(msg):
+        await asyncio.to_thread(input, f"  {msg}  [Enter = continue, Ctrl+C + E-stop = abort] ")
+    await st.go_home()
+    await st.gripper.grab()
+    print(f"lay-down test at the sheet centre, as if holding a bolt gripped at z 200, theta {theta:.0f}")
+    await pause("at home, fingers closed. Next: move to the tilted pose, high")
+    await st.lay_down(240.0, 240.0, 200.0, pause=pause, theta=theta)
+    print("done")
+
+
 async def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["run", "score", "capture", "home", "calibrate", "check"])
+    ap.add_argument("mode", choices=["run", "score", "capture", "home", "calibrate", "check", "laytest"])
+    ap.add_argument("--theta", type=float, default=LAY_THETA, help="laytest: finger roll to try")
     ap.add_argument("--items", type=int, default=6)
     ap.add_argument("--raw", action="store_true",
                     help="send the raw crop instead of the aligned bolt (model v1 only)")
@@ -624,6 +734,8 @@ async def main():
             await mode_calibrate(st, a.spread)
         elif a.mode == "check":
             await mode_check(st)
+        elif a.mode == "laytest":
+            await mode_laytest(st, a.theta)
     finally:
         await robot.close()
 
