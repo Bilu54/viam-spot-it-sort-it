@@ -101,7 +101,8 @@ MAX_PICK_TRIES = 3
 
 # End of run: after the expected count, keep sorting until the sheet has been
 # empty this long. Caps stop it looping on a bolt it cannot pick.
-EMPTY_CONFIRM_S = 3.0
+RELEASE_STEPS = 500          # after a drop, open to 50 mm only (full open costs ~1 s more)
+EMPTY_CONFIRM_S = 2.0
 EXTRA_ITEMS_MAX = 4          # at most this many re-scan items beyond --items
 RUN_TIME_LIMIT_S = 290.0     # judged run is 5 min; stop starting new items after this
 
@@ -528,7 +529,7 @@ class Station:
         th = gripper_theta(bolt["angle_deg"])
         if t_motion_box[0] is None:
             t_motion_box[0] = now()       # first arm motion for this item
-        if bolt.get("clear_mm", float("inf")) < CROWDED_MM:
+        if True:    # always: closing from "bolt width + margin" is ~1 s quicker than from fully open
             width_mm = bolt["width_px"] * MM_PER_PX
             steps = int(min(840, max(300, (width_mm + OPEN_MARGIN_MM) * GRIP_STEPS_PER_MM)))
             try:
@@ -549,14 +550,22 @@ class Station:
             return True
         return pos is None or pos > GRIP_MISS_POS
 
-    async def place(self, decision, bin_xy=None, unreachable=False):
+    async def release(self):
+        try:
+            await self.gripper.do_command({"set": RELEASE_STEPS})
+        except Exception:
+            await self.gripper.open()
+
+    async def place(self, decision, bin_xy=None, unreachable=False, direct=False):
         """Carry to the bin. Returns (still_held_at_the_bin, where_it_went).
 
         bin_xy: where the overhead camera saw the bin; None = use the saved pose.
         A bin that was seen but cannot be reached means the saved pose is empty
         table, so the bolt goes to the hold bin instead.
+        direct: go straight from above the sheet to the bin, without passing home.
         """
-        await self.go_home()
+        if not direct:
+            await self.go_home()
         where = None
         if unreachable:
             where = "hold"
@@ -574,7 +583,7 @@ class Station:
             await self.drop_sw[decision].set_position(2)
             where = "saved"
         held = await self.still_holding()
-        await self.gripper.open()
+        await self.release()
         await self.go_home()
         return held, where
 
@@ -608,7 +617,7 @@ class Station:
 
 
 # -------------------------------------------------------------------- modes --
-async def mode_run(st, items, aligned, find=False):
+async def mode_run(st, items, aligned, find=False, fast=False):
     logs = ROOT / "logs"
     logs.mkdir(exist_ok=True)
     path = logs / f"run_{datetime.now():%Y%m%d_%H%M%S}.csv"
@@ -763,7 +772,8 @@ async def mode_run(st, items, aligned, find=False):
             bin_xy = bins.get(decision)
             if held:
                 ok, where = await st.place(decision, bin_xy,
-                                           unreachable=decision in bins and bin_xy is None)
+                                           unreachable=decision in bins and bin_xy is None,
+                                           direct=fast)
                 if not ok:
                     row["result"] = "dropped in transit"
                     notes.append("lost grip on the way; final scan will re-check the sheet")
@@ -981,6 +991,8 @@ async def main():
                                      "calibrate-overhead", "bins"])
     ap.add_argument("--find-bins", action="store_true",
                     help="run: locate the good/reject bins with the overhead camera")
+    ap.add_argument("--fast", action="store_true",
+                    help="run: carry straight to the bin without passing home first")
     ap.add_argument("--go", action="store_true", help="bins: hover over each located bin")
     ap.add_argument("--theta", type=float, default=LAY_THETA, help="laytest: finger roll to try")
     ap.add_argument("--items", type=int, default=6)
@@ -997,7 +1009,7 @@ async def main():
     try:
         st = Station(robot)
         if a.mode == "run":
-            await mode_run(st, a.items, not a.raw, a.find_bins)
+            await mode_run(st, a.items, not a.raw, a.find_bins, a.fast)
         elif a.mode == "score":
             await mode_score(st, not a.raw)
         elif a.mode == "capture":
