@@ -302,25 +302,41 @@ def fit_affine(src, dst):
 
 
 def match_and_fit(px, world):
-    """Overhead pixels and arm points arrive in different orders: try every pairing."""
+    """Pair overhead pixels with arm points (they arrive in different orders) and fit.
+
+    Pairing: try every order with a simple flat (affine) fit, keeping only the
+    orientation the camera really has - arm +x points left in the overhead
+    image, arm +y points down - because a square of markers fits equally well
+    rotated or mirrored. Final map: a homography, since the camera looks at the
+    table at an angle (14 Nov: flat fit 6-8 mm off on the sheet, homography 0.5).
+    Returns (H 3x3, per-marker error mm) or None.
+    """
     from itertools import permutations
     best = None
     for perm in permutations(range(len(world))):
         M, err = fit_affine(px, [world[i] for i in perm])
-        # A square of markers fits equally well rotated or mirrored, so only
-        # accept the orientation the camera really has: arm +x points left in
-        # the overhead image, arm +y points down (good bin, y < 0, is at the top).
         if not (M[0, 0] < -0.8 and M[1, 1] > 0.8 and abs(M[0, 1]) < 0.7 and abs(M[1, 0]) < 0.7):
             continue
-        if best is None or err.max() < best[1].max():
-            best = (M, err)
-    return best
+        if best is None or err.max() < best[1]:
+            best = (perm, err.max())
+    if best is None:
+        return None
+    dst = np.array([world[i] for i in best[0]], np.float32)
+    src = np.array(px, np.float32)
+    H, _ = cv2.findHomography(src, dst, 0)
+    err = np.array([np.linalg.norm(apply_h(H, u, v) - d) for (u, v), d in zip(src, dst)])
+    return H, err
+
+
+def apply_h(H, u, v):
+    q = np.asarray(H) @ np.array([u, v, 1.0])
+    return q[:2] / q[2]
 
 
 def load_overhead_map():
     if not OVERHEAD_CAL.exists():
         return None
-    return np.array(json.loads(OVERHEAD_CAL.read_text())["M"])
+    return np.array(json.loads(OVERHEAD_CAL.read_text())["H"])
 
 
 # ------------------------------------------------------------- the station --
@@ -358,6 +374,12 @@ class Station:
         imgs, _ = await self.full_cam.get_images()
         return decode_depth(pick(imgs))
 
+    async def wrist_full_frame(self):
+        """Whole wrist-camera colour image (1280x720), not just the train-cam crop."""
+        imgs, _ = await self.full_cam.get_images()
+        col = next(i for i in imgs if "dep" not in str(i.mime_type) and i.name != "depth")
+        return cv2.imdecode(np.frombuffer(col.data, np.uint8), cv2.IMREAD_COLOR)
+
     async def overhead_frame(self):
         imgs, _ = await self.overhead.get_images()
         return cv2.imdecode(np.frombuffer(imgs[0].data, np.uint8), cv2.IMREAD_COLOR)
@@ -373,7 +395,7 @@ class Station:
             return {}
         out = {}
         for name, (u, v, _, cut) in found.items():
-            x, y = np.array([u, v, 1.0]) @ self.overhead_map
+            x, y = apply_h(self.overhead_map, u, v)
             r = float(np.hypot(x, y))
             if not REACH_MM[0] <= r <= REACH_MM[1]:
                 print(f"  ({BIN_COLOUR[name]} bin is {r:.0f} mm from the base - out of reach, using saved pose)")
@@ -841,11 +863,15 @@ async def mode_calibrate_overhead(st):
     """
     await st.gripper.open()
     await st.go_home()
-    await asyncio.to_thread(input, "stick 5 blue tape squares (~2 cm) on the sheet: 4 near the corners "
-                                   "of the wrist view, 1 in the middle. Hands away, then Enter ")
+    await asyncio.to_thread(input, "stick 5 blue tape squares (~2 cm) on the sheet: 4 near the sheet's "
+                                   "corners, 1 in the middle. Hands away, then Enter ")
     await asyncio.sleep(0.5)
-    bolts, big, _ = find_bolts(await st.frame())
-    world = [tuple(pixel_to_world(b["cx"], b["cy"])) for b in bolts if not b["touches_edge"]]
+    # The WHOLE wrist image is used (the train-cam crop is smaller than the sheet);
+    # the pick calibration extends to it by shifting pixels by the crop offset.
+    full = await st.wrist_full_frame()
+    wp, _ = find_sheet_markers(full, hint=(full.shape[1] // 2, full.shape[0] // 2),
+                               s_min=110, v_min=0, min_area=150)
+    world = [tuple(pixel_to_world(u - CROP_X0, v - CROP_Y0)) for u, v in wp]
     px, _ = find_sheet_markers(await st.overhead_frame())
     print(f"wrist camera sees {len(world)} markers, overhead camera sees {len(px)}")
     if len(world) != len(px) or len(px) < 4 or len(px) > 7:
@@ -856,14 +882,14 @@ async def mode_calibrate_overhead(st):
     if fit is None:
         print("could not pair the two views - is the overhead camera still in its usual place?")
         return
-    M, err = fit
+    H, err = fit
     print("fit error per marker (mm): " + ", ".join(f"{e:.1f}" for e in err))
-    if err.max() > 8.0:
-        print("too large (> 8 mm) - not saved. Press the tape flat, spread the squares out, retry.")
+    if err.max() > 4.0:
+        print("too large (> 4 mm) - not saved. Press the tape flat, spread the squares out, retry.")
         return
-    OVERHEAD_CAL.write_text(json.dumps({"M": M.tolist(), "max_err_mm": float(err.max()),
+    OVERHEAD_CAL.write_text(json.dumps({"H": H.tolist(), "max_err_mm": float(err.max()),
                                         "n": len(px), "at": iso(now())}, indent=1))
-    st.overhead_map = M
+    st.overhead_map = H
     print(f"saved {OVERHEAD_CAL.name}. Remove the tape, then:  python sort_loop.py bins")
 
 

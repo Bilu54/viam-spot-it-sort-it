@@ -47,24 +47,32 @@ def find_bins(bgr):
     return out
 
 
-def find_sheet_markers(bgr, hue=(98, 130), min_area=40, max_area=1500):
-    """Centres (u, v) of blue tape squares lying ON the orange sheet."""
+def find_sheet_markers(bgr, hint=SHEET_HINT, s_min=95, v_min=150, hue=(95, 135),
+                       min_area=5, max_frac=0.02):
+    """Centres (u, v) of blue tape squares lying ON the orange sheet.
+
+    Works for the overhead camera (defaults) and for the wrist camera's full
+    frame (hint = image centre). `hint` is any pixel that is on the sheet.
+    """
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     h, s, v = cv2.split(hsv)
-    orange = (((h <= 20) | (h >= 170)) & (s >= 95) & (v >= 150)).astype(np.uint8) * 255   # not cardboard
-    orange = cv2.morphologyEx(orange, cv2.MORPH_CLOSE, np.ones((25, 25), np.uint8))
-    cs = _blobs(orange, 5000)
+    orange = (((h <= 20) | (h >= 170)) & (s >= s_min) & (v >= v_min)).astype(np.uint8) * 255
+    cs = _blobs(orange, 5000)          # s_min / v_min keep cardboard out
     if not cs:
         return [], None
-    sheet = max(cs, key=lambda c: cv2.pointPolygonTest(c, SHEET_HINT, True))   # the one holding the hint
+    sheet = max(cs, key=lambda c: cv2.pointPolygonTest(c, hint, True))   # the one holding the hint
+    hull = cv2.convexHull(sheet)
     inside = np.zeros(h.shape, np.uint8)
-    cv2.drawContours(inside, [cv2.convexHull(sheet)], -1, 255, -1)
-    inside = cv2.erode(inside, np.ones((7, 7), np.uint8))
-    blue = ((h >= hue[0]) & (h <= hue[1]) & (s >= 60)).astype(np.uint8) * 255
+    cv2.drawContours(inside, [hull], -1, 255, -1)
+    k = max(3, int(0.01 * np.sqrt(cv2.contourArea(hull))) * 2 + 1)
+    inside = cv2.erode(inside, np.ones((k, k), np.uint8))
+    blue = ((h >= hue[0]) & (h <= hue[1]) & (s >= 40)).astype(np.uint8) * 255
     blue = cv2.bitwise_and(blue, inside)
+    cnts, _ = cv2.findContours(blue, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     pts = []
-    for c in _blobs(cv2.morphologyEx(blue, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)), min_area):
-        if cv2.contourArea(c) <= max_area:
+    for c in cnts:                      # markers are tiny from overhead: no opening here
+        a = cv2.contourArea(c)
+        if min_area <= a <= max_frac * cv2.contourArea(hull):
             m = cv2.moments(c)
             pts.append((m["m10"] / m["m00"], m["m01"] / m["m00"]))
     return pts, sheet
