@@ -165,6 +165,12 @@ def clearance_px(bolt, others):
 #   ratio < ROUND_RATIO           -> standing (seen end-on, nearly round)
 #   ratio < STUBBY_RATIO          -> ask the depth camera: tall = standing
 #   otherwise                     -> lying
+# 14 Nov 13:34: the laptop lost its connection to the machine right after a
+# 3.3 s depth read, and the two earlier "channel closed" errors today also came
+# with slow depth reads. A raw depth frame is ~1.8 MB per call, so depth is OFF
+# for the demo and standing is judged by shape alone (USE_DEPTH = True restores it).
+USE_DEPTH = False
+SHAPE_ONLY_RATIO = 1.5      # no depth: rounder than this = standing (short hex bolt lying: ~1.7)
 ROUND_RATIO = 1.3
 STUBBY_RATIO = 2.0
 STANDING_TALL_MM = 30.0     # lying bolts read up to ~25 mm (thick head); standing ones 40+
@@ -198,7 +204,10 @@ def choose_bolt(bolts, big, defer=()):
         b["clear_mm"] = clearance_px(b, others) * MM_PER_PX
         b["later"] = is_standing(b) or any(
             abs(b["cx"] - u) < DEFER_PX and abs(b["cy"] - v) < DEFER_PX for u, v in defer)
-    best = max(cands, key=lambda b: (not b["later"], min(b["clear_mm"], 200.0), b["area"]))
+    # order: long lying bolts, then stubby ones, and the roundest (standing) last
+    def rank(b):
+        return 2 if not b["later"] else (1 if ratio_of(b) >= SHAPE_ONLY_RATIO else 0)
+    best = max(cands, key=lambda b: (rank(b), min(b["clear_mm"], 200.0), b["area"]))
     best["last_resort"] = best["later"]
     return best
 
@@ -666,8 +675,8 @@ async def mode_run(st, items, aligned, find=False, fast=False):
             n += 1
             frame, bolt, t_seen = found
             score = await st.score(frame, bolt, aligned)
-            maybe = is_standing(bolt)                       # round or stubby from above
-            standing = ratio_of(bolt) < ROUND_RATIO
+            maybe = USE_DEPTH and is_standing(bolt)         # round or stubby from above
+            standing = ratio_of(bolt) < (ROUND_RATIO if USE_DEPTH else SHAPE_ONLY_RATIO)
             standing_by_depth = False
             # Long bolts are lying: no depth read (it costs 0.3-3 s). Round or
             # stubby shapes get one, and height decides. No reading at all ->
@@ -811,9 +820,10 @@ async def mode_score(st, aligned):
         x, y = pixel_to_world(bolt["cx"], bolt["cy"])
         stamp = f"{datetime.now():%H%M%S}"
         cv2.imwrite(str(out / f"score_{stamp}_{s:.3f}.jpg"), align_bolt(frame, bolt))
-        hgt = await st.bolt_height(bolt)
-        stand = ratio_of(bolt) < ROUND_RATIO or (is_standing(bolt)
-                                                 and (hgt is None or hgt >= STANDING_TALL_MM))
+        hgt = await st.bolt_height(bolt) if USE_DEPTH else None
+        stand = (ratio_of(bolt) < ROUND_RATIO or (is_standing(bolt)
+                                                  and (hgt is None or hgt >= STANDING_TALL_MM))
+                 if USE_DEPTH else ratio_of(bolt) < SHAPE_ONLY_RATIO)
         d = "HOLD [STANDING]" if stand else decide(s).upper()
         print(f"  height {hgt if hgt is None else round(hgt, 1)} mm -> pick z {pick_z(hgt):.0f}")
         print(f"score {s:.3f} -> {d}   ratio {bolt['length_px'] / max(bolt['width_px'], 1):.1f}   at x {x:.0f} y {y:.0f} mm,"
