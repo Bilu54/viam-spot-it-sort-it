@@ -57,9 +57,10 @@ BIN_COLOUR = {"good": "green", "reject": "blue", "hold": "light orange"}   # bin
 # Measured 13 Nov 19:35, model v3 (aligned, afternoon + evening light), lying bolts:
 #   good  0.39 0.45 0.55 0.60 0.67   |   taped 0.73 0.94 1.00 1.00
 # (v2 at 17:22: good 0.10-0.49, taped 0.74-1.00)
-THRESH_GOOD = 0.59         # score below this  -> good bin
-THRESH_BAD = 0.61          # score at/above    -> reject bin; in between -> hold
-# v4 (14 Nov, both lighting conditions): good 0.33-0.57, taped 0.62-0.92 over 5 runs
+THRESH_GOOD = 0.69         # score below this  -> good bin
+THRESH_BAD = 0.73          # score at/above    -> reject bin; in between -> hold
+# Model v3 (back on it 14 Nov 14:03). v3 today: good 0.39-0.64, taped 0.85-0.99; yesterday: good
+# 0.39-0.67, taped 0.73-1.00. v4 was dropped: by 14:00 its ranges crossed (good 0.66, taped 0.57).
 
 # Scattered bolts: pick the most isolated one first, and when a neighbour is
 # close, open the fingers only as wide as needed so they don't clip it.
