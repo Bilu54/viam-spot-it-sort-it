@@ -194,6 +194,22 @@ def pick_z(height_mm):
     return float(min(max(z, Z_PICK), Z_PICK_MAX))
 
 
+# Standing bolts: the shiny tip of a small standing bolt often gives NO depth
+# reading (13 Nov 20:15: a standing bolt read 6 mm). So never trust a low
+# reading for a standing bolt - pick top-down instead: try high first, and on a
+# miss come lower. A tall bolt is caught high (palm never lands on it); a short
+# one is missed harmlessly high, then caught lower.
+STANDING_MIN_H = 15.0
+STANDING_LEVELS = [205.0, 188.0, Z_PICK]   # closed tips ~33, ~16, ~3 mm above the sheet
+
+
+def standing_levels(height_mm):
+    if height_mm is not None and height_mm >= STANDING_MIN_H:
+        z = pick_z(height_mm)
+        return [z] + [l for l in STANDING_LEVELS if l < z - 8]
+    return list(STANDING_LEVELS)
+
+
 def decode_depth(named_img):
     """Viam raw depth (image/vnd.viam.dep) -> HxW uint16 array in mm."""
     d = named_img.data
@@ -391,9 +407,12 @@ async def mode_run(st, items, aligned):
             n += 1
             frame, bolt, t_seen = found
             score = await st.score(frame, bolt, aligned)
-            height = await st.bolt_height(bolt)
-            zp = pick_z(height)
             standing = is_standing(bolt)
+            # Lying bolts always pick at Z_PICK (they're all < 20 mm tall), so skip
+            # the depth read for them - it costs ~1 s of latency.
+            height = await st.bolt_height(bolt) if standing else None
+            levels = standing_levels(height) if standing else [Z_PICK]
+            zp = levels[0]
             decision = "hold" if standing else decide(score)
             t_dec = now()
             notes = []
@@ -415,12 +434,19 @@ async def mode_run(st, items, aligned):
 
             t_motion = [None]
             held = False
-            for attempt in range(1, MAX_PICK_TRIES + 1):
+            for attempt in range(1, max(MAX_PICK_TRIES, len(levels)) + 1):
                 row["pick_tries"] = attempt
+                zp = levels[min(attempt - 1, len(levels) - 1)]
+                row["pick_z"] = round(zp, 1)
                 pos = await st.pick(bolt, t_motion, zp)
                 held = pos is None or pos > GRIP_MISS_POS
                 if held:
                     break
+                if standing and attempt < len(levels):
+                    print(f"[item {n}] standing bolt not caught at z {zp:.0f}; trying lower")
+                    await st.gripper.open()
+                    notes.append(f"standing: missed at z {zp:.0f}, went lower")
+                    continue
                 print(f"[item {n}] missed (gripper pos {pos}); re-locating")
                 await st.gripper.open()
                 await st.go_home()
@@ -429,7 +455,6 @@ async def mode_run(st, items, aligned):
                     notes.append("bolt gone after miss")
                     break
                 frame, bolt, _ = again
-                zp = pick_z(await st.bolt_height(bolt))
                 notes.append("recovered: re-located after miss")
 
             row["first_motion_at"] = iso(t_motion[0])
