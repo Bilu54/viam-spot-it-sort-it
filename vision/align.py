@@ -15,7 +15,7 @@ The same function must be used for training images and for live scoring.
 import cv2
 import numpy as np
 
-from find_bolt import bolt_mask
+from find_bolt import bolt_mask, group_mask
 
 CANVAS_PX = 240      # square cut around the bolt, in crop pixels (bolts are <=165 px long)
 OUT_PX = 256         # model input size (image_size=256 at training)
@@ -39,7 +39,7 @@ def align_bolt(bgr, bolt, canvas_px=CANVAS_PX, out_px=OUT_PX):
     # 4. flatten the background.
     mask = bolt_mask(img)
     # keep only the blob at the centre (drops neighbours that slid into view)
-    n, labels = cv2.connectedComponents(mask)
+    n, labels = group_mask(mask)
     if n > 1:
         centre_label = labels[canvas_px // 2, canvas_px // 2]
         if centre_label == 0:  # centre pixel is background: take nearest blob

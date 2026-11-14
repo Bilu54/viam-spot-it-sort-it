@@ -14,8 +14,12 @@ import numpy as np
 
 # Blob area limits in crop pixels. A small hex bolt is ~1000 px, a long socket
 # bolt ~4500 px. A hand or arm is far bigger, specks are far smaller.
-MIN_AREA = 400
+MIN_AREA = 250
 MAX_AREA = 15000
+# Shiny bolts reflect the orange sheet, so a small bolt can split into pieces
+# (13 Nov 20:23: head and shaft came out as two blobs of 278 + 156 px). Pieces
+# closer than this many pixels (~10 mm) are treated as one object.
+GROUP_PX = 21
 
 
 def bolt_mask(bgr):
@@ -46,20 +50,34 @@ def _describe(c, shape):
     }
 
 
+def group_mask(mask, group_px=GROUP_PX):
+    """Label map where nearby pieces share one label (0 = background)."""
+    grown = cv2.dilate(mask, np.ones((group_px, group_px), np.uint8))
+    n, labels = cv2.connectedComponents(grown)
+    labels[mask == 0] = 0
+    return n, labels
+
+
 def find_bolts(bgr, min_area=MIN_AREA, max_area=MAX_AREA):
     """Return (bolts sorted largest first, oversized blobs, mask).
 
-    Oversized blobs are reported separately so the caller can tell
-    "a hand is in the way" from "no bolt".
+    Nearby pieces are merged into one object (see GROUP_PX); its outline is the
+    convex hull of the pieces. Oversized blobs are reported separately so the
+    caller can tell "a hand is in the way" from "no bolt".
     """
     mask = bolt_mask(bgr)
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    n, labels = group_mask(mask)
     bolts, big = [], []
-    for c in contours:
-        a = cv2.contourArea(c)
+    for k in range(1, n):
+        ys, xs = np.nonzero(labels == k)
+        a = float(xs.size)
         if a < min_area:
             continue
-        (big if a > max_area else bolts).append(_describe(c, bgr.shape))
+        pts = np.stack([xs, ys], axis=1).astype(np.int32)
+        c = cv2.convexHull(pts)
+        d = _describe(c, bgr.shape)
+        d["area"] = a
+        (big if a > max_area else bolts).append(d)
     bolts.sort(key=lambda b: -b["area"])
     return bolts, big, mask
 
