@@ -101,8 +101,7 @@ MAX_PICK_TRIES = 3
 
 # End of run: after the expected count, keep sorting until the sheet has been
 # empty this long. Caps stop it looping on a bolt it cannot pick.
-RELEASE_STEPS = 500          # after a drop, open to 50 mm only (full open costs ~1 s more)
-EMPTY_CONFIRM_S = 2.0
+EMPTY_CONFIRM_S = 3.0
 EXTRA_ITEMS_MAX = 4          # at most this many re-scan items beyond --items
 RUN_TIME_LIMIT_S = 290.0     # judged run is 5 min; stop starting new items after this
 
@@ -165,12 +164,6 @@ def clearance_px(bolt, others):
 #   ratio < ROUND_RATIO           -> standing (seen end-on, nearly round)
 #   ratio < STUBBY_RATIO          -> ask the depth camera: tall = standing
 #   otherwise                     -> lying
-# 14 Nov 13:34: the laptop lost its connection to the machine right after a
-# 3.3 s depth read, and the two earlier "channel closed" errors today also came
-# with slow depth reads. A raw depth frame is ~1.8 MB per call, so depth is OFF
-# for the demo and standing is judged by shape alone (USE_DEPTH = True restores it).
-USE_DEPTH = False
-SHAPE_ONLY_RATIO = 1.5      # no depth: rounder than this = standing (short hex bolt lying: ~1.7)
 ROUND_RATIO = 1.3
 STUBBY_RATIO = 2.0
 STANDING_TALL_MM = 30.0     # lying bolts read up to ~25 mm (thick head); standing ones 40+
@@ -204,10 +197,7 @@ def choose_bolt(bolts, big, defer=()):
         b["clear_mm"] = clearance_px(b, others) * MM_PER_PX
         b["later"] = is_standing(b) or any(
             abs(b["cx"] - u) < DEFER_PX and abs(b["cy"] - v) < DEFER_PX for u, v in defer)
-    # order: long lying bolts, then stubby ones, and the roundest (standing) last
-    def rank(b):
-        return 2 if not b["later"] else (1 if ratio_of(b) >= SHAPE_ONLY_RATIO else 0)
-    best = max(cands, key=lambda b: (rank(b), min(b["clear_mm"], 200.0), b["area"]))
+    best = max(cands, key=lambda b: (not b["later"], min(b["clear_mm"], 200.0), b["area"]))
     best["last_resort"] = best["later"]
     return best
 
@@ -451,7 +441,7 @@ class Station:
             # One depth-only frame: asking for colour + depth, three times in a
             # row, cost 3-5 s of latency (14 Nov). Falls back to the full read.
             t0 = now()
-            frames = [await asyncio.wait_for(self.depth_frame(), timeout=2.5)]   # never hang on depth
+            frames = [await self.depth_frame()]
             self.last_depth_ms = int((now() - t0) * 1000)
             depth = np.stack(frames)               # N x H x W
             mask = np.zeros(frames[0].shape, np.uint8)
@@ -538,7 +528,7 @@ class Station:
         th = gripper_theta(bolt["angle_deg"])
         if t_motion_box[0] is None:
             t_motion_box[0] = now()       # first arm motion for this item
-        if True:    # always: closing from "bolt width + margin" is ~1 s quicker than from fully open
+        if bolt.get("clear_mm", float("inf")) < CROWDED_MM:
             width_mm = bolt["width_px"] * MM_PER_PX
             steps = int(min(840, max(300, (width_mm + OPEN_MARGIN_MM) * GRIP_STEPS_PER_MM)))
             try:
@@ -559,22 +549,14 @@ class Station:
             return True
         return pos is None or pos > GRIP_MISS_POS
 
-    async def release(self):
-        try:
-            await self.gripper.do_command({"set": RELEASE_STEPS})
-        except Exception:
-            await self.gripper.open()
-
-    async def place(self, decision, bin_xy=None, unreachable=False, direct=False):
+    async def place(self, decision, bin_xy=None, unreachable=False):
         """Carry to the bin. Returns (still_held_at_the_bin, where_it_went).
 
         bin_xy: where the overhead camera saw the bin; None = use the saved pose.
         A bin that was seen but cannot be reached means the saved pose is empty
         table, so the bolt goes to the hold bin instead.
-        direct: go straight from above the sheet to the bin, without passing home.
         """
-        if not direct:
-            await self.go_home()
+        await self.go_home()
         where = None
         if unreachable:
             where = "hold"
@@ -592,7 +574,7 @@ class Station:
             await self.drop_sw[decision].set_position(2)
             where = "saved"
         held = await self.still_holding()
-        await self.release()
+        await self.gripper.open()
         await self.go_home()
         return held, where
 
@@ -626,7 +608,7 @@ class Station:
 
 
 # -------------------------------------------------------------------- modes --
-async def mode_run(st, items, aligned, find=False, fast=False):
+async def mode_run(st, items, aligned, find=False):
     logs = ROOT / "logs"
     logs.mkdir(exist_ok=True)
     path = logs / f"run_{datetime.now():%Y%m%d_%H%M%S}.csv"
@@ -675,8 +657,8 @@ async def mode_run(st, items, aligned, find=False, fast=False):
             n += 1
             frame, bolt, t_seen = found
             score = await st.score(frame, bolt, aligned)
-            maybe = USE_DEPTH and is_standing(bolt)         # round or stubby from above
-            standing = ratio_of(bolt) < (ROUND_RATIO if USE_DEPTH else SHAPE_ONLY_RATIO)
+            maybe = is_standing(bolt)                       # round or stubby from above
+            standing = ratio_of(bolt) < ROUND_RATIO
             standing_by_depth = False
             # Long bolts are lying: no depth read (it costs 0.3-3 s). Round or
             # stubby shapes get one, and height decides. No reading at all ->
@@ -781,8 +763,7 @@ async def mode_run(st, items, aligned, find=False, fast=False):
             bin_xy = bins.get(decision)
             if held:
                 ok, where = await st.place(decision, bin_xy,
-                                           unreachable=decision in bins and bin_xy is None,
-                                           direct=fast)
+                                           unreachable=decision in bins and bin_xy is None)
                 if not ok:
                     row["result"] = "dropped in transit"
                     notes.append("lost grip on the way; final scan will re-check the sheet")
@@ -820,10 +801,9 @@ async def mode_score(st, aligned):
         x, y = pixel_to_world(bolt["cx"], bolt["cy"])
         stamp = f"{datetime.now():%H%M%S}"
         cv2.imwrite(str(out / f"score_{stamp}_{s:.3f}.jpg"), align_bolt(frame, bolt))
-        hgt = await st.bolt_height(bolt) if USE_DEPTH else None
-        stand = (ratio_of(bolt) < ROUND_RATIO or (is_standing(bolt)
-                                                  and (hgt is None or hgt >= STANDING_TALL_MM))
-                 if USE_DEPTH else ratio_of(bolt) < SHAPE_ONLY_RATIO)
+        hgt = await st.bolt_height(bolt)
+        stand = ratio_of(bolt) < ROUND_RATIO or (is_standing(bolt)
+                                                 and (hgt is None or hgt >= STANDING_TALL_MM))
         d = "HOLD [STANDING]" if stand else decide(s).upper()
         print(f"  height {hgt if hgt is None else round(hgt, 1)} mm -> pick z {pick_z(hgt):.0f}")
         print(f"score {s:.3f} -> {d}   ratio {bolt['length_px'] / max(bolt['width_px'], 1):.1f}   at x {x:.0f} y {y:.0f} mm,"
@@ -1001,11 +981,6 @@ async def main():
                                      "calibrate-overhead", "bins"])
     ap.add_argument("--find-bins", action="store_true",
                     help="run: locate the good/reject bins with the overhead camera")
-    ap.add_argument("--depth", action="store_true",
-                    help="use the depth camera to confirm standing bolts (off by default: "
-                         "large depth frames coincided with connection drops on 14 Nov)")
-    ap.add_argument("--fast", action="store_true",
-                    help="run: carry straight to the bin without passing home first")
     ap.add_argument("--go", action="store_true", help="bins: hover over each located bin")
     ap.add_argument("--theta", type=float, default=LAY_THETA, help="laytest: finger roll to try")
     ap.add_argument("--items", type=int, default=6)
@@ -1015,8 +990,6 @@ async def main():
     ap.add_argument("--spread", type=float, default=50.0,
                     help="calibrate: mm from the centre to each corner point")
     a = ap.parse_args()
-    global USE_DEPTH
-    USE_DEPTH = a.depth
 
     opts = RobotClient.Options.with_api_key(
         api_key=os.environ["VIAM_API_KEY"], api_key_id=os.environ["VIAM_API_KEY_ID"])
@@ -1024,7 +997,7 @@ async def main():
     try:
         st = Station(robot)
         if a.mode == "run":
-            await mode_run(st, a.items, not a.raw, a.find_bins, a.fast)
+            await mode_run(st, a.items, not a.raw, a.find_bins)
         elif a.mode == "score":
             await mode_score(st, not a.raw)
         elif a.mode == "capture":
