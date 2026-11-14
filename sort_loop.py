@@ -288,7 +288,9 @@ def free_spot(frame):
 OVERHEAD_CAM = "overview-cam"
 OVERHEAD_CAL = ROOT / "calibration" / "overhead_to_world.json"
 Z_DROP = 300.0                 # wrist height over a located bin (fingertips ~13 cm above the table)
-REACH_MM = (230.0, 620.0)      # distance from the arm base a bin centre may be
+REACH_MM = (230.0, 620.0)      # distance from the arm base the drop point may be
+Y_MIN_MM = -365.0              # the workcell's side wall: at y -410 the planner refused (14 Nov 12:18)
+AIM_SHIFT_MAX = 80.0           # the drop point may move this far from a bin's centre to stay reachable
 DEPTH_CHECK_SMALL = False      # depth read cost 1-3 s per small bolt (14 Nov 11:52); thick standing
                                # bolts are found by shape, thin ones were unreliable anyway
 
@@ -395,14 +397,21 @@ class Station:
             return {}
         out = {}
         for name, (u, v, _, cut) in found.items():
-            x, y = apply_h(self.overhead_map, u, v)
+            cx, cy = apply_h(self.overhead_map, u, v)
+            # Aim at the bin's centre, pulled back inside what the arm can reach.
+            x, y = float(cx), max(float(cy), Y_MIN_MM)
             r = float(np.hypot(x, y))
-            if not REACH_MM[0] <= r <= REACH_MM[1]:
-                print(f"  ({BIN_COLOUR[name]} bin is {r:.0f} mm from the base - out of reach, using saved pose)")
+            if r > REACH_MM[1]:
+                x, y = x * REACH_MM[1] / r, y * REACH_MM[1] / r
+            elif r < REACH_MM[0]:
+                x, y = x * REACH_MM[0] / max(r, 1.0), y * REACH_MM[0] / max(r, 1.0)
+            if np.hypot(x - cx, y - cy) > AIM_SHIFT_MAX:
+                print(f"  ({BIN_COLOUR[name]} bin at x {cx:.0f} y {cy:.0f} is out of reach)")
+                out[name] = None                     # seen, but cannot be reached
                 continue
             if cut:
                 print(f"  ({BIN_COLOUR[name]} bin is partly outside the overhead view - aim may be off)")
-            out[name] = (float(x), float(y))
+            out[name] = (x, y)
         return out
 
     async def bolt_height(self, bolt):
@@ -524,26 +533,34 @@ class Station:
             return True
         return pos is None or pos > GRIP_MISS_POS
 
-    async def place(self, decision, bin_xy=None):
-        """Carry to the bin. Returns False if the bolt was lost on the way.
+    async def place(self, decision, bin_xy=None, unreachable=False):
+        """Carry to the bin. Returns (still_held_at_the_bin, where_it_went).
 
         bin_xy: where the overhead camera saw the bin; None = use the saved pose.
+        A bin that was seen but cannot be reached means the saved pose is empty
+        table, so the bolt goes to the hold bin instead.
         """
         await self.go_home()
-        moved = False
-        if bin_xy is not None:
+        where = None
+        if unreachable:
+            where = "hold"
+        elif bin_xy is not None:
             try:
                 await self.arm.move_to_position(down_pose(bin_xy[0], bin_xy[1], Z_DROP, 0.0))
-                moved = True
+                where = "located"
             except Exception as e:
-                print(f"  (could not reach the located bin, using saved pose: {str(e)[:80]})")
+                print(f"  (could not reach the located bin: {str(e)[:90]})")
                 await self.go_home()
-        if not moved:
+                where = "hold"
+        if where == "hold":
+            await self.drop_sw["hold"].set_position(2)
+        elif where is None:
             await self.drop_sw[decision].set_position(2)
+            where = "saved"
         held = await self.still_holding()
         await self.gripper.open()
         await self.go_home()
-        return held
+        return held, where
 
     async def lay_down(self, u, v, z_grip, pause=None, theta=LAY_THETA):
         """Lay the held (tip-gripped, hanging) bolt flat at pixel (u, v). False if it was lost."""
@@ -725,17 +742,24 @@ async def mode_run(st, items, aligned, find=False):
 
             row["first_motion_at"] = iso(t_motion[0])
             row["latency_ms"] = int((t_motion[0] - t_seen) * 1000)
-            bin_xy = (await bins_task).get(decision) if bins_task else None
+            bins = (await bins_task) if bins_task else {}
+            bin_xy = bins.get(decision)
             if held:
-                if await st.place(decision, bin_xy):
-                    row["result"] = f"placed in {DROPS[decision]} ({BIN_COLOUR[decision]} bin)"
-                    if bin_xy:
-                        row["result"] += f" located at x {bin_xy[0]:.0f} y {bin_xy[1]:.0f}"
-                    elif find and decision != "hold":
-                        notes.append("bin not located: saved pose used")
-                else:
+                ok, where = await st.place(decision, bin_xy,
+                                           unreachable=decision in bins and bin_xy is None)
+                if not ok:
                     row["result"] = "dropped in transit"
                     notes.append("lost grip on the way; final scan will re-check the sheet")
+                elif where == "located":
+                    row["result"] = (f"placed in {BIN_COLOUR[decision]} bin, located at"
+                                     f" x {bin_xy[0]:.0f} y {bin_xy[1]:.0f}")
+                elif where == "hold" and decision != "hold":
+                    row["result"] = f"placed in {DROPS['hold']} ({BIN_COLOUR['hold']} bin)"
+                    notes.append(f"{BIN_COLOUR[decision]} bin out of reach: held instead")
+                else:
+                    row["result"] = f"placed in {DROPS[decision]} ({BIN_COLOUR[decision]} bin)"
+                    if find and decision != "hold":
+                        notes.append("bin not seen by the overhead camera: saved pose used")
             else:
                 await st.gripper.open()
                 await st.go_home()
@@ -901,14 +925,22 @@ async def mode_bins(st, go):
     bins = await st.locate_bins()
     for k in ("good", "reject"):
         print(f"  {k:6s} ({BIN_COLOUR[k]}): " + (f"x {bins[k][0]:.0f}  y {bins[k][1]:.0f} mm"
-                                                  if k in bins else "NOT FOUND"))
+                                                  if bins.get(k) else
+                                                  ("OUT OF REACH" if k in bins else "NOT FOUND")))
     if not go:
         return
     await st.gripper.grab()
-    for k, (x, y) in bins.items():
+    for k, xy in bins.items():
+        if xy is None:
+            continue
+        x, y = xy
         await asyncio.to_thread(input, f"Enter = hover over the {BIN_COLOUR[k]} bin (hand on E-stop) ")
         await st.go_home()
-        await st.arm.move_to_position(down_pose(x, y, Z_DROP, 0.0))
+        try:
+            await st.arm.move_to_position(down_pose(x, y, Z_DROP, 0.0))
+        except Exception as e:
+            print(f"  planner refused: {str(e)[:120]}")
+            continue
         await asyncio.to_thread(input, "  is the gripper over the middle of the bin? Enter = home ")
         await st.go_home()
     await st.gripper.open()
