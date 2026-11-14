@@ -242,6 +242,7 @@ LAY_APPROACH_MM = 70.0      # come in this much higher first, then straight down
 LAY_OPEN_STEPS = 200        # open only ~20 mm so a finger cannot swing into the sheet
 LAY_MIN_FREE_MM = 35.0      # need an empty circle this big to lay a bolt down
 LAY_MAX_PER_RUN = 4
+LAY_MAX_V = 270             # lay down only in image rows above this (far half of the sheet)
 
 
 def tilt_pose(px, py, pz, reach, tilt_deg=LAY_TILT_DEG, theta=LAY_THETA):
@@ -256,6 +257,7 @@ def free_spot(frame):
     _, _, mask = find_bolts(frame)
     free = (mask == 0).astype(np.uint8)
     free[0, :] = free[-1, :] = free[:, 0] = free[:, -1] = 0     # sheet edges count as occupied
+    free[LAY_MAX_V:, :] = 0      # rows nearer the arm base: the tilted wrist has no room there
     dist = cv2.distanceTransform(free, cv2.DIST_L2, 5)
     v, u = np.unravel_index(int(dist.argmax()), dist.shape)
     return float(u), float(v), float(dist[v, u]) * MM_PER_PX
@@ -412,9 +414,6 @@ class Station:
         bx = x + 12.0                                       # bolt ends up centred on (x, y)
         high = tilt_pose(bx, y, LAY_CLEAR_MM + LAY_APPROACH_MM, reach, theta=theta)
         low = tilt_pose(bx, y, LAY_CLEAR_MM, reach, theta=theta)
-        t = np.radians(LAY_TILT_DEG)
-        back = Pose(x=low.x - 50 * np.sin(t), y=y, z=low.z + 50 * np.cos(t),
-                    o_x=low.o_x, o_y=0, o_z=low.o_z, theta=theta)
         await self.arm.move_to_position(high)
         if pause:
             await pause(f"tilted, high (wrist z {high.z:.0f}). Next: straight down to wrist z {low.z:.0f}")
@@ -429,8 +428,8 @@ class Station:
             print(f"  (partial open failed: {e})")
         await asyncio.sleep(0.4)
         if pause:
-            await pause("opened. Next: back away along the tool, then home")
-        await self.arm.move_to_position(back)
+            await pause("opened. Next: straight back up, then home")
+        await self.arm.move_to_position(high)     # a pose we already reached, so it always solves
         await self.go_home()
         await self.gripper.open()
         return held
