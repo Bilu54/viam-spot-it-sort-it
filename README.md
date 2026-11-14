@@ -28,6 +28,7 @@ home pose ─► wrist camera (train-cam crop) ─► find bolt (colour mask)
 | Anomaly model, not object detection | Learns "normal" from good parts, so it can flag a defect type it has never seen |
 | Locate → align → inspect (`vision/align.py`) | Bolts rotated to one pose, head right, flat background, so the model learns bolts, not positions or shadows |
 | Three-way decision with a **hold** band | Uncertain parts go to a human instead of the wrong bin |
+| **Scattered bolts: most isolated first** | Gap from each bolt's outline to every other blob; pick the largest gap. Neighbour under 60 mm → open the fingers only to bolt width + 30 mm (`gripper set`), so they don't clip it. Alignment flattens neighbours out of the model's view |
 | **Pick height from depth** | RealSense depth gives item height (sheet around it − its top). Fingers close 15 mm below the top, never lower than z 175, so a tall standing bolt is gripped near its top and the palm never lands on it |
 | **Standing bolt → hold** (length/width < 1.6) | From above, a standing bolt's shaft is hidden, so no model can inspect it; v2 scored 6 standing good bolts 0.40–1.00. Lying bolts measure ≥ 2.25 |
 | Gripper position check after grab | Fingers stopping short (pos ~178) = holding; near 0 = missed, so re-locate and retry (recovery) |

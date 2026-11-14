@@ -54,6 +54,13 @@ HOME, DROPS = "home-pose", {"good": "drop-good", "reject": "drop-reject", "hold"
 THRESH_GOOD = 0.63         # score below this  -> good bin
 THRESH_BAD = 0.70          # score at/above    -> reject bin; in between -> hold
 
+# Scattered bolts: pick the most isolated one first, and when a neighbour is
+# close, open the fingers only as wide as needed so they don't clip it.
+MM_PER_PX = 0.52             # train-cam scale at home (robot-held calibration)
+CROWDED_MM = 60.0            # a neighbour closer than this -> partial opening
+OPEN_MARGIN_MM = 30.0        # finger opening = bolt width + this
+GRIP_STEPS_PER_MM = 10.0     # gripper pos 0..840 ~ 0..84 mm
+
 # A bolt standing on its head looks nearly round from above (lying bolts are
 # >= ~2.2 long-to-wide). Its shaft is hidden from the top camera, so the model
 # cannot inspect it: send it to hold for a human instead of guessing.
@@ -116,6 +123,31 @@ def gripper_theta(image_angle_deg):
     while t >= 90.0:
         t -= 180.0
     return t
+
+
+def clearance_px(bolt, others):
+    """Smallest gap in pixels between this bolt's outline and any other blob."""
+    if not others:
+        return float("inf")
+    pts = bolt["contour"].reshape(-1, 2).astype(np.float32)
+    best = float("inf")
+    for o in others:
+        c = o["contour"]
+        for x, y in pts[:: max(1, len(pts) // 60)]:          # sample the outline
+            d = -cv2.pointPolygonTest(c, (float(x), float(y)), True)
+            best = min(best, max(d, 0.0))
+    return best
+
+
+def choose_bolt(bolts, big):
+    """Most isolated fully-visible bolt (ties: the larger one). Adds 'clear_mm'."""
+    cands = [b for b in bolts if not b["touches_edge"]]
+    if not cands:
+        return None
+    for b in cands:
+        others = [o for o in bolts + big if o is not b]
+        b["clear_mm"] = clearance_px(b, others) * MM_PER_PX
+    return max(cands, key=lambda b: (min(b["clear_mm"], 200.0), b["area"]))
 
 
 def is_standing(bolt):
@@ -227,10 +259,11 @@ class Station:
         return c.confidence if c.class_name == "anomalous" else 1.0 - c.confidence
 
     async def wait_for_bolt(self, poll_s=0.15, quiet=False):
-        """Block until one bolt sits still and fully in view.
+        """Block until a bolt (the most isolated one, if several) sits still in view.
 
-        Returns (frame, bolt, t_first_seen). t_first_seen is the first frame
-        in which any bolt appeared - the judges' "item entering view".
+        Returns (frame, bolt, t_first_seen). t_first_seen is the first frame in
+        which that bolt was seen - the judges' "item entering view". A hand or
+        arm in view (an oversized blob) pauses everything.
         """
         t_first, prev, stable = None, None, 0
         last_msg = 0.0
@@ -239,9 +272,8 @@ class Station:
             bolts, big, _ = find_bolts(frame)
             if bolts and t_first is None:
                 t_first = now()
-            ok = bolts and not big and not bolts[0]["touches_edge"]
-            if ok:
-                b = bolts[0]
+            b = None if big else choose_bolt(bolts, big)
+            if b is not None:
                 if prev and (abs(b["cx"] - prev["cx"]) < STABLE_PX
                              and abs(b["cy"] - prev["cy"]) < STABLE_PX
                              and abs(b["angle_deg"] - prev["angle_deg"]) < STABLE_DEG):
@@ -250,13 +282,15 @@ class Station:
                     stable = 0
                 prev = b
                 if stable >= STABLE_FRAMES - 1:
+                    b["n_visible"] = len(bolts)
                     return frame, b, t_first or now()
             else:
                 prev, stable = None, 0
                 if not bolts:
                     t_first = None
             if not quiet and now() - last_msg > 5:
-                why = "hand/arm in view" if big else ("bolt at crop edge" if bolts else "waiting for a bolt")
+                why = ("hand/arm in view" if big else
+                       ("bolt at crop edge" if bolts else "waiting for a bolt"))
                 print(f"  ... {why}")
                 last_msg = now()
             await asyncio.sleep(poll_s)
@@ -267,6 +301,13 @@ class Station:
         th = gripper_theta(bolt["angle_deg"])
         if t_motion_box[0] is None:
             t_motion_box[0] = now()       # first arm motion for this item
+        if bolt.get("clear_mm", float("inf")) < CROWDED_MM:
+            width_mm = bolt["width_px"] * MM_PER_PX
+            steps = int(min(840, max(300, (width_mm + OPEN_MARGIN_MM) * GRIP_STEPS_PER_MM)))
+            try:
+                await self.gripper.do_command({"set": steps})
+            except Exception as e:
+                print(f"  (partial open failed, using full open: {e})")
         await self.arm.move_to_position(down_pose(x, y, Z_HOVER, th))
         await self.arm.move_to_position(down_pose(x, y, z_pick, th))
         await self.gripper.grab()
@@ -319,7 +360,9 @@ async def mode_run(st, items, aligned):
                 row["confidence"] = 1.0   # certain it cannot be inspected from above
             print(f"[item {n}] score {score:.3f} -> {decision.upper()}"
                   f" (conf {row['confidence']})" + ("  [STANDING]" if standing else "")
-                  + f"   height {row['height_mm']} mm -> pick z {zp:.0f}")
+                  + f"   height {row['height_mm']} mm -> pick z {zp:.0f}"
+                  + (f"   [{bolt['n_visible']} on sheet, clearance {bolt['clear_mm']:.0f} mm]"
+                     if bolt.get("n_visible", 1) > 1 else ""))
 
             t_motion = [None]
             held = False
