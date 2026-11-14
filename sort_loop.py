@@ -111,6 +111,27 @@ STABLE_FRAMES = 2
 STABLE_PX = 6.0
 STABLE_DEG = 6.0
 
+# Limits per model version, so switching the model on the machine can never
+# leave the wrong limits in force. Read from the machine at start-up.
+MODEL_LIMITS = {"3": (0.69, 0.73),      # v3: good 0.39-0.67, taped 0.73-1.00
+                "4": (0.59, 0.61)}      # v4: good 0.33-0.66, taped 0.44-0.92 (they cross)
+
+
+async def use_limits_for_loaded_model(robot):
+    """Ask the machine which model version is loaded and set the limits to match."""
+    global THRESH_GOOD, THRESH_BAD
+    try:
+        from viam.services.generic import Generic
+        res = await Generic.from_robot(robot, "ov-diag").do_command(
+            {"command": "get_compiled_properties", "mlmodel_name": "ov-anomaly"})
+        ver = str(res["model_path"]).split("armfarm10-bolts-")[1].split("/")[0]
+        THRESH_GOOD, THRESH_BAD = MODEL_LIMITS[ver]
+        print(f"model on the machine: v{ver}  ->  good < {THRESH_GOOD} <= hold < {THRESH_BAD} <= reject")
+    except Exception as e:
+        print(f"!! could not read the model version ({str(e)[:60]}); using limits "
+              f"{THRESH_GOOD} / {THRESH_BAD} - check they match the loaded model")
+
+
 CAL = json.loads((ROOT / "calibration" / "pixel_to_world.json").read_text())
 PICK = json.loads((ROOT / "calibration" / "pick_params.json").read_text())
 A = np.array(CAL["A"])                      # [u, v, 1] @ A -> [x_mm, y_mm]
@@ -1006,6 +1027,8 @@ async def main():
     robot = await RobotClient.at_address(ADDRESS, opts)
     try:
         st = Station(robot)
+        if a.mode in ("run", "score"):
+            await use_limits_for_loaded_model(robot)
         if a.mode == "run":
             await mode_run(st, a.items, not a.raw, a.find_bins)
         elif a.mode == "score":
