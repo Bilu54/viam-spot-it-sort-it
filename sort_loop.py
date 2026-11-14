@@ -47,6 +47,7 @@ ADDRESS = os.environ.get("VIAM_ADDRESS", "armfarm10-main.310sld03v2.viam.cloud")
 CAM = "train-cam"          # wrist camera cropped to the orange sheet, valid at home-pose only
 VISION = "anomaly"         # viam-labs:anomalib:vision on ov-anomaly (Arc GPU, f32)
 HOME, DROPS = "home-pose", {"good": "drop-good", "reject": "drop-reject", "hold": "drop-hold"}
+BIN_COLOUR = {"good": "green", "reject": "blue", "hold": "light orange"}   # bin linings, 14 Nov
 
 # Decision thresholds on the anomaly score (0 = normal, 1 = anomalous).
 # Measured 13 Nov 19:35, model v3 (aligned, afternoon + evening light), lying bolts:
@@ -479,6 +480,7 @@ async def mode_run(st, items, aligned):
     w.writeheader()
     f.flush()
     print(f"log: {path}")
+    print("bins: " + ", ".join(f"{k.upper()} = {v}" for k, v in BIN_COLOUR.items()))
     print(f"thresholds: good < {THRESH_GOOD} <= hold < {THRESH_BAD} <= reject"
           f"   model input: {'aligned crop' if aligned else 'raw crop'}")
 
@@ -575,7 +577,7 @@ async def mode_run(st, items, aligned):
                    "height_mm": "" if height is None else round(height, 1), "pick_z": round(zp, 1),
                    "decided_at": iso(t_dec), "first_motion_at": "",
                    "latency_ms": "", "pick_tries": 0, "result": "", "note": ""}
-            print(f"[item {n}] score {score:.3f} -> {decision.upper()}"
+            print(f"[item {n}] score {score:.3f} -> {decision.upper()} [{BIN_COLOUR[decision]}]"
                   f" (conf {row['confidence']})" + ("  [STANDING]" if standing else "")
                   + f"   height {row['height_mm']} mm"
                   + (f" (depth read {st.last_depth_ms} ms)" if height is not None else "")
@@ -612,7 +614,7 @@ async def mode_run(st, items, aligned):
             row["latency_ms"] = int((t_motion[0] - t_seen) * 1000)
             if held:
                 if await st.place(decision):
-                    row["result"] = f"placed in {DROPS[decision]}"
+                    row["result"] = f"placed in {DROPS[decision]} ({BIN_COLOUR[decision]} bin)"
                 else:
                     row["result"] = "dropped in transit"
                     notes.append("lost grip on the way; final scan will re-check the sheet")
