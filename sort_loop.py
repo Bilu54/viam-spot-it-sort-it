@@ -117,19 +117,12 @@ MODEL_LIMITS = {"3": (0.69, 0.73),      # v3: good 0.39-0.67, taped 0.73-1.00
                 "4": (0.59, 0.61)}      # v4: good 0.33-0.66, taped 0.44-0.92 (they cross)
 
 
-async def use_limits_for_loaded_model(robot):
-    """Ask the machine which model version is loaded and set the limits to match."""
+def use_limits_for(version):
+    """Set the limits for the model version named on the command line."""
     global THRESH_GOOD, THRESH_BAD
-    try:
-        from viam.services.generic import Generic
-        res = await Generic.from_robot(robot, "ov-diag").do_command(
-            {"command": "get_compiled_properties", "mlmodel_name": "ov-anomaly"})
-        ver = str(res["model_path"]).split("armfarm10-bolts-")[1].split("/")[0]
-        THRESH_GOOD, THRESH_BAD = MODEL_LIMITS[ver]
-        print(f"model on the machine: v{ver}  ->  good < {THRESH_GOOD} <= hold < {THRESH_BAD} <= reject")
-    except Exception as e:
-        print(f"!! could not read the model version ({str(e)[:60]}); using limits "
-              f"{THRESH_GOOD} / {THRESH_BAD} - check they match the loaded model")
+    THRESH_GOOD, THRESH_BAD = MODEL_LIMITS[version]
+    print(f"limits for model v{version}: good < {THRESH_GOOD} <= hold < {THRESH_BAD} <= reject"
+          f"   (the machine must have v{version} loaded)")
 
 
 CAL = json.loads((ROOT / "calibration" / "pixel_to_world.json").read_text())
@@ -1012,6 +1005,8 @@ async def main():
                                      "calibrate-overhead", "bins"])
     ap.add_argument("--find-bins", action="store_true",
                     help="run: locate the good/reject bins with the overhead camera")
+    ap.add_argument("--model", choices=["3", "4"], default="3",
+                    help="which model version is loaded on the machine (sets the limits)")
     ap.add_argument("--go", action="store_true", help="bins: hover over each located bin")
     ap.add_argument("--theta", type=float, default=LAY_THETA, help="laytest: finger roll to try")
     ap.add_argument("--items", type=int, default=6)
@@ -1028,7 +1023,7 @@ async def main():
     try:
         st = Station(robot)
         if a.mode in ("run", "score"):
-            await use_limits_for_loaded_model(robot)
+            use_limits_for(a.model)
         if a.mode == "run":
             await mode_run(st, a.items, not a.raw, a.find_bins)
         elif a.mode == "score":
