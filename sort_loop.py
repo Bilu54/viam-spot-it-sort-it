@@ -152,19 +152,32 @@ def clearance_px(bolt, others):
     return best
 
 
-def choose_bolt(bolts, big):
-    """Most isolated fully-visible bolt (ties: the larger one). Adds 'clear_mm'."""
+def is_standing(bolt):
+    return bolt["length_px"] / max(bolt["width_px"], 1.0) < STANDING_RATIO
+
+
+DEFER_PX = 30.0     # a bolt within this of a remembered standing position is that bolt
+
+
+def choose_bolt(bolts, big, defer=()):
+    """Lying bolts first (most isolated, ties: larger); standing bolts last.
+
+    Standing bolts are laid down with a tilted gripper, which needs a clear
+    sheet (14 Nov 11:20: laying one down among others knocked them). `defer`
+    holds positions of bolts found to be standing by depth. Adds 'clear_mm' and
+    'last_resort' (True when only standing bolts are left).
+    """
     cands = [b for b in bolts if not b["touches_edge"]]
     if not cands:
         return None
     for b in cands:
         others = [o for o in bolts + big if o is not b]
         b["clear_mm"] = clearance_px(b, others) * MM_PER_PX
-    return max(cands, key=lambda b: (min(b["clear_mm"], 200.0), b["area"]))
-
-
-def is_standing(bolt):
-    return bolt["length_px"] / max(bolt["width_px"], 1.0) < STANDING_RATIO
+        b["later"] = is_standing(b) or any(
+            abs(b["cx"] - u) < DEFER_PX and abs(b["cy"] - v) < DEFER_PX for u, v in defer)
+    best = max(cands, key=lambda b: (not b["later"], min(b["clear_mm"], 200.0), b["area"]))
+    best["last_resort"] = best["later"]
+    return best
 
 
 def decide(score):
@@ -328,7 +341,7 @@ class Station:
         c = cls[0]
         return c.confidence if c.class_name == "anomalous" else 1.0 - c.confidence
 
-    async def wait_for_bolt(self, poll_s=0.15, quiet=False, timeout=None):
+    async def wait_for_bolt(self, poll_s=0.15, quiet=False, timeout=None, defer=()):
         """Block until a bolt (the most isolated one, if several) sits still in view.
 
         Returns (frame, bolt, t_first_seen). t_first_seen is the first frame in
@@ -347,7 +360,7 @@ class Station:
                 t_start = now()          # a hand in view: don't call the sheet empty
             if bolts and t_first is None:
                 t_first = now()
-            b = None if big else choose_bolt(bolts, big)
+            b = None if big else choose_bolt(bolts, big, defer)
             if b is not None:
                 if prev and (abs(b["cx"] - prev["cx"]) < STABLE_PX
                              and abs(b["cy"] - prev["cy"]) < STABLE_PX
@@ -456,6 +469,7 @@ async def mode_run(st, items, aligned):
     n = 0
     lays = 0                 # lay-downs done this run
     just_laid = False        # the bolt we are about to see was standing a moment ago
+    defer = []               # positions of standing bolts to leave until the lying ones are gone
     try:
         while True:
             rescan = n >= items
@@ -464,14 +478,14 @@ async def mode_run(st, items, aligned):
                     print("\nre-scan cap reached - stopping")
                     break
                 print(f"\n[final scan] checking the sheet ({EMPTY_CONFIRM_S:.0f} s) ...")
-                found = await st.wait_for_bolt(quiet=True, timeout=EMPTY_CONFIRM_S)
+                found = await st.wait_for_bolt(quiet=True, timeout=EMPTY_CONFIRM_S, defer=defer)
                 if found is None:
                     print("[final scan] sheet empty - done")
                     break
                 print("[final scan] a bolt is still on the sheet - sorting it")
             else:
                 print(f"\n[item {n + 1}] waiting at home ...")
-                found = await st.wait_for_bolt()
+                found = await st.wait_for_bolt(defer=defer)
             if now() - t_run > RUN_TIME_LIMIT_S:
                 print("time limit reached - not starting another item")
                 break
@@ -488,6 +502,14 @@ async def mode_run(st, items, aligned):
                 standing = standing_by_depth = True
             levels = standing_levels(height) if standing else [Z_PICK]
             zp = levels[0]
+
+            # Standing, but lying bolts are still on the sheet: leave it for last.
+            if (standing and not bolt.get("last_resort") and bolt.get("n_visible", 1) > 1
+                    and len(defer) < 6):
+                print(f"[item {n}] standing bolt - leaving it until the lying bolts are sorted")
+                defer.append((bolt["cx"], bolt["cy"]))
+                n -= 1
+                continue
 
             # Standing bolt: lay it down and inspect it properly on the next pass.
             # (Not if we just tried that, or there is no room - then it goes to hold.)
@@ -510,6 +532,7 @@ async def mode_run(st, items, aligned):
                         print(f"[item {n}] could not grip the standing bolt - re-scanning")
                         await st.go_home()
                     lays += 1
+                    defer.clear()       # the sheet has changed; remembered positions are stale
                     just_laid = True
                     n -= 1          # same item: it gets its number and log row once inspected
                     continue
