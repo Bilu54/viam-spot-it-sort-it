@@ -12,6 +12,9 @@ Modes
     python sort_loop.py calibrate                     robot-held teach points -> new pixel map
     python sort_loop.py check                         hover over a bolt without grabbing
     python sort_loop.py laytest [--theta 0]           step through the lay-down move, no bolt
+    python sort_loop.py calibrate-overhead            overhead camera -> arm coordinates (tape markers)
+    python sort_loop.py bins [--go]                   show where the bins are; --go hovers over each
+    python sort_loop.py run --find-bins               good/reject bins located by the overhead camera
 
 Needs env vars VIAM_API_KEY and VIAM_API_KEY_ID (machine's CONNECT tab).
 """
@@ -40,6 +43,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "vision"))
 from align import align_bolt  # noqa: E402
 from find_bolt import find_bolts  # noqa: E402
+from find_bins import find_bins, find_sheet_markers  # noqa: E402
 
 # ----------------------------------------------------------------- settings --
 ADDRESS = os.environ.get("VIAM_ADDRESS", "armfarm10-main.310sld03v2.viam.cloud")
@@ -278,6 +282,47 @@ def free_spot(frame):
     return float(u), float(v), float(dist[v, u]) * MM_PER_PX
 
 
+# Movable bins (14 Nov): the overhead camera finds the green (good) and blue
+# (reject) linings; the hold bin stays at its saved pose. Any doubt - bin not
+# seen, out of reach, planner refuses - falls back to the saved pose.
+OVERHEAD_CAM = "overview-cam"
+OVERHEAD_CAL = ROOT / "calibration" / "overhead_to_world.json"
+Z_DROP = 300.0                 # wrist height over a located bin (fingertips ~13 cm above the table)
+REACH_MM = (230.0, 620.0)      # distance from the arm base a bin centre may be
+DEPTH_CHECK_SMALL = False      # depth read cost 1-3 s per small bolt (14 Nov 11:52); thick standing
+                               # bolts are found by shape, thin ones were unreliable anyway
+
+
+def fit_affine(src, dst):
+    """Least-squares [u, v, 1] @ M -> [x, y]; returns (M, per-point error)."""
+    S = np.hstack([np.asarray(src, float), np.ones((len(src), 1))])
+    D = np.asarray(dst, float)
+    M, *_ = np.linalg.lstsq(S, D, rcond=None)
+    return M, np.linalg.norm(S @ M - D, axis=1)
+
+
+def match_and_fit(px, world):
+    """Overhead pixels and arm points arrive in different orders: try every pairing."""
+    from itertools import permutations
+    best = None
+    for perm in permutations(range(len(world))):
+        M, err = fit_affine(px, [world[i] for i in perm])
+        # A square of markers fits equally well rotated or mirrored, so only
+        # accept the orientation the camera really has: arm +x points left in
+        # the overhead image, arm +y points down (good bin, y < 0, is at the top).
+        if not (M[0, 0] < -0.8 and M[1, 1] > 0.8 and abs(M[0, 1]) < 0.7 and abs(M[1, 0]) < 0.7):
+            continue
+        if best is None or err.max() < best[1].max():
+            best = (M, err)
+    return best
+
+
+def load_overhead_map():
+    if not OVERHEAD_CAL.exists():
+        return None
+    return np.array(json.loads(OVERHEAD_CAL.read_text())["M"])
+
+
 # ------------------------------------------------------------- the station --
 class Station:
     def __init__(self, robot):
@@ -290,6 +335,8 @@ class Station:
         self.home_sw = Switch.from_robot(robot, HOME)
         self.drop_sw = {k: Switch.from_robot(robot, v) for k, v in DROPS.items()}
         self.depth_only = True
+        self.overhead = Camera.from_robot(robot, OVERHEAD_CAM)
+        self.overhead_map = load_overhead_map()
         self.last_depth_ms = None
 
     async def frame(self):
@@ -310,6 +357,31 @@ class Station:
             self.depth_only = False          # this camera does not filter; stop trying
         imgs, _ = await self.full_cam.get_images()
         return decode_depth(pick(imgs))
+
+    async def overhead_frame(self):
+        imgs, _ = await self.overhead.get_images()
+        return cv2.imdecode(np.frombuffer(imgs[0].data, np.uint8), cv2.IMREAD_COLOR)
+
+    async def locate_bins(self):
+        """{'good': (x, y), ...} in arm mm for every bin seen and reachable right now."""
+        if self.overhead_map is None:
+            return {}
+        try:
+            found = find_bins(await self.overhead_frame())
+        except Exception as e:
+            print(f"  (overhead camera unavailable: {e})")
+            return {}
+        out = {}
+        for name, (u, v, _, cut) in found.items():
+            x, y = np.array([u, v, 1.0]) @ self.overhead_map
+            r = float(np.hypot(x, y))
+            if not REACH_MM[0] <= r <= REACH_MM[1]:
+                print(f"  ({BIN_COLOUR[name]} bin is {r:.0f} mm from the base - out of reach, using saved pose)")
+                continue
+            if cut:
+                print(f"  ({BIN_COLOUR[name]} bin is partly outside the overhead view - aim may be off)")
+            out[name] = (float(x), float(y))
+        return out
 
     async def bolt_height(self, bolt):
         """Item height above the sheet from RealSense depth, in mm (None if unavailable).
@@ -430,10 +502,22 @@ class Station:
             return True
         return pos is None or pos > GRIP_MISS_POS
 
-    async def place(self, decision):
-        """Carry to the bin. Returns False if the bolt was lost on the way."""
+    async def place(self, decision, bin_xy=None):
+        """Carry to the bin. Returns False if the bolt was lost on the way.
+
+        bin_xy: where the overhead camera saw the bin; None = use the saved pose.
+        """
         await self.go_home()
-        await self.drop_sw[decision].set_position(2)
+        moved = False
+        if bin_xy is not None:
+            try:
+                await self.arm.move_to_position(down_pose(bin_xy[0], bin_xy[1], Z_DROP, 0.0))
+                moved = True
+            except Exception as e:
+                print(f"  (could not reach the located bin, using saved pose: {str(e)[:80]})")
+                await self.go_home()
+        if not moved:
+            await self.drop_sw[decision].set_position(2)
         held = await self.still_holding()
         await self.gripper.open()
         await self.go_home()
@@ -469,7 +553,7 @@ class Station:
 
 
 # -------------------------------------------------------------------- modes --
-async def mode_run(st, items, aligned):
+async def mode_run(st, items, aligned, find=False):
     logs = ROOT / "logs"
     logs.mkdir(exist_ok=True)
     path = logs / f"run_{datetime.now():%Y%m%d_%H%M%S}.csv"
@@ -484,6 +568,11 @@ async def mode_run(st, items, aligned):
     print(f"thresholds: good < {THRESH_GOOD} <= hold < {THRESH_BAD} <= reject"
           f"   model input: {'aligned crop' if aligned else 'raw crop'}")
 
+    if find and st.overhead_map is None:
+        print("--find-bins: no overhead calibration yet (run calibrate-overhead) - using saved poses")
+        find = False
+    if find:
+        print("bins located by the overhead camera for every item (hold bin: saved pose)")
     await st.gripper.open()
     await st.go_home()
     t_run = now()
@@ -518,7 +607,7 @@ async def mode_run(st, items, aligned):
             # Big lying bolts always pick at Z_PICK, so skip the depth read for
             # them (~1 s). Small blobs are checked: they may be standing bolts.
             height = (await st.bolt_height(bolt)
-                      if standing or bolt["area"] < SMALL_AREA_PX else None)
+                      if standing or (DEPTH_CHECK_SMALL and bolt["area"] < SMALL_AREA_PX) else None)
             if not standing and height is not None and height >= STANDING_H_MM:
                 standing = standing_by_depth = True
             levels = standing_levels(height) if standing else [Z_PICK]
@@ -585,6 +674,8 @@ async def mode_run(st, items, aligned):
                   + (f"   [{bolt['n_visible']} on sheet, clearance {bolt['clear_mm']:.0f} mm]"
                      if bolt.get("n_visible", 1) > 1 else ""))
 
+            # look for the bins now, while the arm is still at home and out of the way
+            bins_task = asyncio.create_task(st.locate_bins()) if find and decision != "hold" else None
             t_motion = [None]
             held = False
             for attempt in range(1, max(MAX_PICK_TRIES, len(levels)) + 1):
@@ -612,9 +703,14 @@ async def mode_run(st, items, aligned):
 
             row["first_motion_at"] = iso(t_motion[0])
             row["latency_ms"] = int((t_motion[0] - t_seen) * 1000)
+            bin_xy = (await bins_task).get(decision) if bins_task else None
             if held:
-                if await st.place(decision):
+                if await st.place(decision, bin_xy):
                     row["result"] = f"placed in {DROPS[decision]} ({BIN_COLOUR[decision]} bin)"
+                    if bin_xy:
+                        row["result"] += f" located at x {bin_xy[0]:.0f} y {bin_xy[1]:.0f}"
+                    elif find and decision != "hold":
+                        notes.append("bin not located: saved pose used")
                 else:
                     row["result"] = "dropped in transit"
                     notes.append("lost grip on the way; final scan will re-check the sheet")
@@ -736,6 +832,62 @@ async def mode_check(st):
         await st.arm.move_to_position(down_pose(x, y, Z_HOVER, th))
 
 
+async def mode_calibrate_overhead(st):
+    """Fit overhead pixels -> arm mm from blue tape squares on the orange sheet.
+
+    The wrist camera already knows where things on the sheet are in arm
+    coordinates (that is how picking works). The overhead camera sees the same
+    squares, so pairing the two views gives the overhead camera's map.
+    """
+    await st.gripper.open()
+    await st.go_home()
+    await asyncio.to_thread(input, "stick 5 blue tape squares (~2 cm) on the sheet: 4 near the corners "
+                                   "of the wrist view, 1 in the middle. Hands away, then Enter ")
+    await asyncio.sleep(0.5)
+    bolts, big, _ = find_bolts(await st.frame())
+    world = [tuple(pixel_to_world(b["cx"], b["cy"])) for b in bolts if not b["touches_edge"]]
+    px, _ = find_sheet_markers(await st.overhead_frame())
+    print(f"wrist camera sees {len(world)} markers, overhead camera sees {len(px)}")
+    if len(world) != len(px) or len(px) < 4 or len(px) > 7:
+        print("need the SAME number in both views, 4 to 7. Check nothing else is on the sheet, "
+              "squares are not at the very edge, and try again.")
+        return
+    fit = match_and_fit(px, world)
+    if fit is None:
+        print("could not pair the two views - is the overhead camera still in its usual place?")
+        return
+    M, err = fit
+    print("fit error per marker (mm): " + ", ".join(f"{e:.1f}" for e in err))
+    if err.max() > 8.0:
+        print("too large (> 8 mm) - not saved. Press the tape flat, spread the squares out, retry.")
+        return
+    OVERHEAD_CAL.write_text(json.dumps({"M": M.tolist(), "max_err_mm": float(err.max()),
+                                        "n": len(px), "at": iso(now())}, indent=1))
+    st.overhead_map = M
+    print(f"saved {OVERHEAD_CAL.name}. Remove the tape, then:  python sort_loop.py bins")
+
+
+async def mode_bins(st, go):
+    """Print where the overhead camera puts each bin; --go hovers over them to check."""
+    if st.overhead_map is None:
+        sys.exit("no overhead calibration yet: python sort_loop.py calibrate-overhead")
+    await st.go_home()
+    bins = await st.locate_bins()
+    for k in ("good", "reject"):
+        print(f"  {k:6s} ({BIN_COLOUR[k]}): " + (f"x {bins[k][0]:.0f}  y {bins[k][1]:.0f} mm"
+                                                  if k in bins else "NOT FOUND"))
+    if not go:
+        return
+    await st.gripper.grab()
+    for k, (x, y) in bins.items():
+        await asyncio.to_thread(input, f"Enter = hover over the {BIN_COLOUR[k]} bin (hand on E-stop) ")
+        await st.go_home()
+        await st.arm.move_to_position(down_pose(x, y, Z_DROP, 0.0))
+        await asyncio.to_thread(input, "  is the gripper over the middle of the bin? Enter = home ")
+        await st.go_home()
+    await st.gripper.open()
+
+
 async def mode_laytest(st, theta):
     """Step through the lay-down move with EMPTY, closed fingers, pausing at each stage."""
     async def pause(msg):
@@ -750,7 +902,11 @@ async def mode_laytest(st, theta):
 
 async def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["run", "score", "capture", "home", "calibrate", "check", "laytest"])
+    ap.add_argument("mode", choices=["run", "score", "capture", "home", "calibrate", "check", "laytest",
+                                     "calibrate-overhead", "bins"])
+    ap.add_argument("--find-bins", action="store_true",
+                    help="run: locate the good/reject bins with the overhead camera")
+    ap.add_argument("--go", action="store_true", help="bins: hover over each located bin")
     ap.add_argument("--theta", type=float, default=LAY_THETA, help="laytest: finger roll to try")
     ap.add_argument("--items", type=int, default=6)
     ap.add_argument("--raw", action="store_true",
@@ -766,7 +922,7 @@ async def main():
     try:
         st = Station(robot)
         if a.mode == "run":
-            await mode_run(st, a.items, not a.raw)
+            await mode_run(st, a.items, not a.raw, a.find_bins)
         elif a.mode == "score":
             await mode_score(st, not a.raw)
         elif a.mode == "capture":
@@ -779,6 +935,10 @@ async def main():
             await mode_calibrate(st, a.spread)
         elif a.mode == "check":
             await mode_check(st)
+        elif a.mode == "calibrate-overhead":
+            await mode_calibrate_overhead(st)
+        elif a.mode == "bins":
+            await mode_bins(st, a.go)
         elif a.mode == "laytest":
             await mode_laytest(st, a.theta)
     finally:
