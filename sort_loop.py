@@ -52,9 +52,9 @@ HOME, DROPS = "home-pose", {"good": "drop-good", "reject": "drop-reject", "hold"
 # Measured 13 Nov 19:35, model v3 (aligned, afternoon + evening light), lying bolts:
 #   good  0.39 0.45 0.55 0.60 0.67   |   taped 0.73 0.94 1.00 1.00
 # (v2 at 17:22: good 0.10-0.49, taped 0.74-1.00)
-THRESH_GOOD = 0.63         # score below this  -> good bin
-THRESH_BAD = 0.70          # score at/above    -> reject bin; in between -> hold
-# v4 (14 Nov, both lighting conditions): good 0.39-0.53, taped 0.79-0.88 -> same limits fit
+THRESH_GOOD = 0.60         # score below this  -> good bin
+THRESH_BAD = 0.65          # score at/above    -> reject bin; in between -> hold
+# v4 (14 Nov, both lighting conditions): good 0.33-0.54, taped 0.71-0.92 over 3 runs
 
 # Scattered bolts: pick the most isolated one first, and when a neighbour is
 # close, open the fingers only as wide as needed so they don't clip it.
@@ -288,11 +288,27 @@ class Station:
         self.vision = VisionClient.from_robot(robot, VISION)
         self.home_sw = Switch.from_robot(robot, HOME)
         self.drop_sw = {k: Switch.from_robot(robot, v) for k, v in DROPS.items()}
+        self.depth_only = True
+        self.last_depth_ms = None
 
     async def frame(self):
         imgs, _ = await self.cam.get_images()
         buf = np.frombuffer(imgs[0].data, np.uint8)
         return cv2.imdecode(buf, cv2.IMREAD_COLOR)
+
+    async def depth_frame(self):
+        def pick(imgs):
+            return next((i for i in imgs if "dep" in str(i.mime_type) or i.name == "depth"), None)
+        if self.depth_only:
+            try:
+                imgs, _ = await self.full_cam.get_images(filter_source_names=["depth"])
+                if pick(imgs) is not None:
+                    return decode_depth(pick(imgs))
+            except Exception:
+                pass
+            self.depth_only = False          # this camera does not filter; stop trying
+        imgs, _ = await self.full_cam.get_images()
+        return decode_depth(pick(imgs))
 
     async def bolt_height(self, bolt):
         """Item height above the sheet from RealSense depth, in mm (None if unavailable).
@@ -302,12 +318,11 @@ class Station:
         so the bolt's contour (crop pixels) maps straight into the depth image.
         """
         try:
-            # 2 frames fill depth holes on shiny metal; fetched together so the
-            # wait is one frame, not three in a row (14 Nov: 3-8 s latency).
-            got = await asyncio.gather(self.full_cam.get_images(), self.full_cam.get_images())
-            frames = [decode_depth(next(i for i in imgs
-                                        if "dep" in str(i.mime_type) or i.name == "depth"))
-                      for imgs, _ in got]
+            # One depth-only frame: asking for colour + depth, three times in a
+            # row, cost 3-5 s of latency (14 Nov). Falls back to the full read.
+            t0 = now()
+            frames = [await self.depth_frame()]
+            self.last_depth_ms = int((now() - t0) * 1000)
             depth = np.stack(frames)               # N x H x W
             mask = np.zeros(frames[0].shape, np.uint8)
             c = bolt["contour"] + np.array([[[CROP_X0, CROP_Y0]]])
@@ -562,7 +577,9 @@ async def mode_run(st, items, aligned):
                    "latency_ms": "", "pick_tries": 0, "result": "", "note": ""}
             print(f"[item {n}] score {score:.3f} -> {decision.upper()}"
                   f" (conf {row['confidence']})" + ("  [STANDING]" if standing else "")
-                  + f"   height {row['height_mm']} mm -> pick z {zp:.0f}"
+                  + f"   height {row['height_mm']} mm"
+                  + (f" (depth read {st.last_depth_ms} ms)" if height is not None else "")
+                  + f" -> pick z {zp:.0f}"
                   + (f"   [{bolt['n_visible']} on sheet, clearance {bolt['clear_mm']:.0f} mm]"
                      if bolt.get("n_visible", 1) > 1 else ""))
 
