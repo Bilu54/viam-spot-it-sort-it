@@ -86,6 +86,12 @@ GRIP_MISS_POS = 20         # gripper reports 0 (shut) .. 840 (open); below this 
                            # (~10 units per mm of opening; a 5 mm bolt reads ~50)
 MAX_PICK_TRIES = 3
 
+# End of run: after the expected count, keep sorting until the sheet has been
+# empty this long. Caps stop it looping on a bolt it cannot pick.
+EMPTY_CONFIRM_S = 3.0
+EXTRA_ITEMS_MAX = 4          # at most this many re-scan items beyond --items
+RUN_TIME_LIMIT_S = 290.0     # judged run is 5 min; stop starting new items after this
+
 # Item arrival: a bolt must sit still for this many frames before we act.
 STABLE_FRAMES = 2
 STABLE_PX = 6.0
@@ -258,7 +264,7 @@ class Station:
         c = cls[0]
         return c.confidence if c.class_name == "anomalous" else 1.0 - c.confidence
 
-    async def wait_for_bolt(self, poll_s=0.15, quiet=False):
+    async def wait_for_bolt(self, poll_s=0.15, quiet=False, timeout=None):
         """Block until a bolt (the most isolated one, if several) sits still in view.
 
         Returns (frame, bolt, t_first_seen). t_first_seen is the first frame in
@@ -267,9 +273,14 @@ class Station:
         """
         t_first, prev, stable = None, None, 0
         last_msg = 0.0
+        t_start = now()
         while True:
+            if timeout is not None and now() - t_start > timeout:
+                return None
             frame = await self.frame()
             bolts, big, _ = find_bolts(frame)
+            if big and timeout is not None:
+                t_start = now()          # a hand in view: don't call the sheet empty
             if bolts and t_first is None:
                 t_first = now()
             b = None if big else choose_bolt(bolts, big)
@@ -315,11 +326,21 @@ class Station:
         await self.arm.move_to_position(down_pose(x, y, Z_HOVER, th))
         return res.get("pos")
 
+    async def still_holding(self):
+        try:
+            pos = (await self.gripper.do_command({"get": True})).get("pos")
+        except Exception:
+            return True
+        return pos is None or pos > GRIP_MISS_POS
+
     async def place(self, decision):
+        """Carry to the bin. Returns False if the bolt was lost on the way."""
         await self.go_home()
         await self.drop_sw[decision].set_position(2)
+        held = await self.still_holding()
         await self.gripper.open()
         await self.go_home()
+        return held
 
 
 # -------------------------------------------------------------------- modes --
@@ -339,25 +360,46 @@ async def mode_run(st, items, aligned):
 
     await st.gripper.open()
     await st.go_home()
+    t_run = now()
+    n = 0
     try:
-        for n in range(1, items + 1):
-            print(f"\n[item {n}] waiting at home ...")
-            frame, bolt, t_seen = await st.wait_for_bolt()
+        while True:
+            rescan = n >= items
+            if rescan:
+                if n >= items + EXTRA_ITEMS_MAX:
+                    print("\nre-scan cap reached - stopping")
+                    break
+                print(f"\n[final scan] checking the sheet ({EMPTY_CONFIRM_S:.0f} s) ...")
+                found = await st.wait_for_bolt(quiet=True, timeout=EMPTY_CONFIRM_S)
+                if found is None:
+                    print("[final scan] sheet empty - done")
+                    break
+                print("[final scan] a bolt is still on the sheet - sorting it")
+            else:
+                print(f"\n[item {n + 1}] waiting at home ...")
+                found = await st.wait_for_bolt()
+            if now() - t_run > RUN_TIME_LIMIT_S:
+                print("time limit reached - not starting another item")
+                break
+            n += 1
+            frame, bolt, t_seen = found
             score = await st.score(frame, bolt, aligned)
             height = await st.bolt_height(bolt)
             zp = pick_z(height)
             standing = is_standing(bolt)
             decision = "hold" if standing else decide(score)
             t_dec = now()
+            notes = []
+            if standing:
+                notes.append("standing upright: shaft hidden from top camera")
+            if rescan:
+                notes.append("final scan: bolt left on sheet")
             row = {"item": n, "decision": decision,
-                   "confidence": round(decision_confidence(decision, score), 3),
+                   "confidence": 1.0 if standing else round(decision_confidence(decision, score), 3),
                    "timestamp": iso(t_seen), "score": round(score, 4),
                    "height_mm": "" if height is None else round(height, 1), "pick_z": round(zp, 1),
                    "decided_at": iso(t_dec), "first_motion_at": "",
-                   "latency_ms": "", "pick_tries": 0, "result": "",
-                   "note": "standing upright: shaft hidden from top camera" if standing else ""}
-            if standing:
-                row["confidence"] = 1.0   # certain it cannot be inspected from above
+                   "latency_ms": "", "pick_tries": 0, "result": "", "note": ""}
             print(f"[item {n}] score {score:.3f} -> {decision.upper()}"
                   f" (conf {row['confidence']})" + ("  [STANDING]" if standing else "")
                   + f"   height {row['height_mm']} mm -> pick z {zp:.0f}"
@@ -375,22 +417,31 @@ async def mode_run(st, items, aligned):
                 print(f"[item {n}] missed (gripper pos {pos}); re-locating")
                 await st.gripper.open()
                 await st.go_home()
-                frame, bolt, _ = await st.wait_for_bolt(quiet=True)
+                again = await st.wait_for_bolt(quiet=True, timeout=5.0)
+                if again is None:
+                    notes.append("bolt gone after miss")
+                    break
+                frame, bolt, _ = again
                 zp = pick_z(await st.bolt_height(bolt))
-                row["note"] = (row["note"] + "; " if row["note"] else "") + "recovered: re-located after miss"
+                notes.append("recovered: re-located after miss")
 
             row["first_motion_at"] = iso(t_motion[0])
             row["latency_ms"] = int((t_motion[0] - t_seen) * 1000)
             if held:
-                await st.place(decision)
-                row["result"] = f"placed in {DROPS[decision]}"
+                if await st.place(decision):
+                    row["result"] = f"placed in {DROPS[decision]}"
+                else:
+                    row["result"] = "dropped in transit"
+                    notes.append("lost grip on the way; final scan will re-check the sheet")
             else:
                 await st.gripper.open()
                 await st.go_home()
                 row["result"] = "pick failed"
+            row["note"] = "; ".join(notes)
             w.writerow(row)
             f.flush()
-            print(f"[item {n}] {row['result']}   latency {row['latency_ms']} ms")
+            print(f"[item {n}] {row['result']}   latency {row['latency_ms']} ms"
+                  f"   (run time {now() - t_run:.0f} s)")
     finally:
         f.close()
         print(f"\nlog saved: {path}")
