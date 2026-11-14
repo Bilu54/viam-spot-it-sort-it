@@ -22,12 +22,28 @@ MAX_AREA = 15000
 GROUP_PX = 21
 
 
+# A shiny bolt mirrors the orange sheet, so parts of it have an orange HUE and
+# used to be erased as "sheet" (14 Nov, darker light: half of each bolt went
+# missing and thin bolts broke into pieces). The reflection is duller AND
+# darker than the sheet right around it, so compare each pixel with the local
+# sheet colour as well. Shadows (darker but just as saturated) and glare
+# (duller but brighter) still count as sheet.
+DULL_S = 40      # this much less saturated than the surrounding sheet ...
+DULL_V = 10      # ... and this much darker -> bolt, even if its hue is orange
+
+
 def bolt_mask(bgr):
     """255 where the pixel is NOT orange sheet (bolt, tape, hand...)."""
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    h, s, _ = cv2.split(hsv)
+    h, s, v = cv2.split(hsv)
     orange = ((h <= 30) | (h >= 170)) & (s >= 70)
-    mask = np.where(orange, 0, 255).astype(np.uint8)
+    small = cv2.resize(hsv, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
+    k = min(41, (min(small.shape[:2]) - 1) // 2 * 2 + 1)
+    size = (bgr.shape[1], bgr.shape[0])
+    s_bg = cv2.resize(cv2.medianBlur(small[..., 1], k), size).astype(np.int16)
+    v_bg = cv2.resize(cv2.medianBlur(small[..., 2], k), size).astype(np.int16)
+    dull = (s.astype(np.int16) < s_bg - DULL_S) & (v.astype(np.int16) < v_bg - DULL_V)
+    mask = np.where(orange & ~dull, 0, 255).astype(np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
     return mask
