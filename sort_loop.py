@@ -65,6 +65,12 @@ GRIP_STEPS_PER_MM = 10.0     # gripper pos 0..840 ~ 0..84 mm
 # >= ~2.2 long-to-wide). Its shaft is hidden from the top camera, so the model
 # cannot inspect it: send it to hold for a human instead of guessing.
 STANDING_RATIO = 1.6
+# Second signal: a small standing bolt can still look elongated from above
+# (leaning, or seen slightly from the side - 13 Nov 20:25, ratio 3.0). Lying
+# bolts read at most ~22 mm tall, so >= 24 mm from depth means standing.
+# Only small blobs are checked, so big lying bolts keep their ~0.3 s latency.
+STANDING_H_MM = 24.0
+SMALL_AREA_PX = 1500
 
 # Pick geometry (arm base frame, mm). Wrist flange heights, gripper pointing down.
 Z_HOVER = 290.0
@@ -408,16 +414,21 @@ async def mode_run(st, items, aligned):
             frame, bolt, t_seen = found
             score = await st.score(frame, bolt, aligned)
             standing = is_standing(bolt)
-            # Lying bolts always pick at Z_PICK (they're all < 20 mm tall), so skip
-            # the depth read for them - it costs ~1 s of latency.
-            height = await st.bolt_height(bolt) if standing else None
+            standing_by_depth = False
+            # Big lying bolts always pick at Z_PICK, so skip the depth read for
+            # them (~1 s). Small blobs are checked: they may be standing bolts.
+            height = (await st.bolt_height(bolt)
+                      if standing or bolt["area"] < SMALL_AREA_PX else None)
+            if not standing and height is not None and height >= STANDING_H_MM:
+                standing = standing_by_depth = True
             levels = standing_levels(height) if standing else [Z_PICK]
             zp = levels[0]
             decision = "hold" if standing else decide(score)
             t_dec = now()
             notes = []
             if standing:
-                notes.append("standing upright: shaft hidden from top camera")
+                notes.append("standing upright" + (" (by depth height)" if standing_by_depth else "")
+                             + ": shaft hidden from top camera")
             if rescan:
                 notes.append("final scan: bolt left on sheet")
             row = {"item": n, "decision": decision,
@@ -489,8 +500,10 @@ async def mode_score(st, aligned):
         x, y = pixel_to_world(bolt["cx"], bolt["cy"])
         stamp = f"{datetime.now():%H%M%S}"
         cv2.imwrite(str(out / f"score_{stamp}_{s:.3f}.jpg"), align_bolt(frame, bolt))
-        d = "HOLD [STANDING]" if is_standing(bolt) else decide(s).upper()
         hgt = await st.bolt_height(bolt)
+        stand = is_standing(bolt) or (hgt is not None and hgt >= STANDING_H_MM
+                                      and bolt["area"] < SMALL_AREA_PX)
+        d = "HOLD [STANDING]" if stand else decide(s).upper()
         print(f"  height {hgt if hgt is None else round(hgt, 1)} mm -> pick z {pick_z(hgt):.0f}")
         print(f"score {s:.3f} -> {d}   ratio {bolt['length_px'] / max(bolt['width_px'], 1):.1f}   at x {x:.0f} y {y:.0f} mm,"
               f" angle {bolt['angle_deg']:.0f} deg, theta {gripper_theta(bolt['angle_deg']):.0f}")
