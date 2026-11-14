@@ -231,21 +231,28 @@ class Station:
         so the bolt's contour (crop pixels) maps straight into the depth image.
         """
         try:
-            imgs, _ = await self.full_cam.get_images()
-            dep = next(i for i in imgs if "dep" in str(i.mime_type) or i.name == "depth")
-            depth = decode_depth(dep)
-            mask = np.zeros(depth.shape, np.uint8)
+            frames = []
+            for _ in range(3):                     # 3 frames: fills depth holes on shiny metal
+                imgs, _ = await self.full_cam.get_images()
+                dep = next(i for i in imgs if "dep" in str(i.mime_type) or i.name == "depth")
+                frames.append(decode_depth(dep))
+            depth = np.stack(frames)               # 3 x H x W
+            mask = np.zeros(frames[0].shape, np.uint8)
             c = bolt["contour"] + np.array([[[CROP_X0, CROP_Y0]]])
             cv2.drawContours(mask, [c], -1, 255, -1)
-            inner = cv2.erode(mask, np.ones((5, 5), np.uint8))   # skip edge pixels
-            near = cv2.dilate(mask, np.ones((17, 17), np.uint8))
-            far = cv2.dilate(mask, np.ones((61, 61), np.uint8))
+            # Slightly GROW the bolt region: colour/depth alignment is off by a few
+            # pixels, and a standing bolt's top is tiny - shrinking it can miss it.
+            obj = cv2.dilate(mask, np.ones((7, 7), np.uint8)) > 0
+            near = cv2.dilate(mask, np.ones((21, 21), np.uint8))
+            far = cv2.dilate(mask, np.ones((65, 65), np.uint8))
             ring = (far > 0) & (near == 0)
-            top = depth[(inner > 0) & (depth > 0)]
-            table = depth[ring & (depth > 0)]
-            if top.size < 10 or table.size < 50:
+            top = depth[:, obj]
+            table = depth[:, ring]
+            top, table = top[top > 0], table[table > 0]
+            if top.size < 5 or table.size < 50:
                 return None
-            h = float(np.median(table) - np.percentile(top, 10))
+            # closest few % of the bolt = its top; median of the ring = the sheet
+            h = float(np.median(table) - np.percentile(top, 3))
             return max(0.0, min(h, 150.0))
         except Exception as e:  # depth is a refinement; never block a pick on it
             print(f"  (depth unavailable: {e})")
