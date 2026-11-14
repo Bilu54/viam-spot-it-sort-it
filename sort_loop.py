@@ -115,15 +115,18 @@ STABLE_DEG = 6.0
 # leave the wrong limits in force. Read from the machine at start-up.
 MODEL_LIMITS = {"3": (0.69, 0.73),      # v3: good 0.39-0.67, taped 0.73-1.00
                 "4": (0.59, 0.61),      # v4: good 0.33-0.66, taped 0.44-0.92 (they cross)
-                "4loose": (0.69, 0.73)} # v4, never rejecting a good bolt; misses subtle tape
+                "4loose": (0.69, 0.73), # v4, never rejecting a good bolt; misses subtle tape
+                "both": (0.68, 0.72)}   # average of v3 and v4 - set from paired scores
+VISION_V4 = "anomaly-v4"                # second vision service, model v4 (with `anomaly` on v3)
 
 
 def use_limits_for(version):
     """Set the limits for the model version named on the command line."""
     global THRESH_GOOD, THRESH_BAD
     THRESH_GOOD, THRESH_BAD = MODEL_LIMITS[version]
-    print(f"limits '{version}': good < {THRESH_GOOD} <= hold < {THRESH_BAD} <= reject"
-          f"   (the machine must have model v{version[0]} loaded)")
+    print(f"limits '{version}': good < {THRESH_GOOD} <= hold < {THRESH_BAD} <= reject   "
+          + ("(v3 and v4 both loaded; score = their average)" if version == "both"
+             else f"(the machine must have model v{version[0]} loaded)"))
 
 
 CAL = json.loads((ROOT / "calibration" / "pixel_to_world.json").read_text())
@@ -393,6 +396,8 @@ class Station:
         self.home_sw = Switch.from_robot(robot, HOME)
         self.drop_sw = {k: Switch.from_robot(robot, v) for k, v in DROPS.items()}
         self.depth_only = True
+        self.vision2 = None          # second model, set by --model both
+        self.last_pair = None
         self.overhead = Camera.from_robot(robot, OVERHEAD_CAM)
         self.overhead_map = load_overhead_map()
         self.last_depth_ms = None
@@ -493,14 +498,26 @@ class Station:
         await self.home_sw.set_position(2)
 
     async def score(self, frame, bolt, aligned):
-        if aligned:
-            ok, jpg = cv2.imencode(".jpg", align_bolt(frame, bolt))
-            cls = await self.vision.get_classifications(
-                ViamImage(jpg.tobytes(), CameraMimeType.JPEG), 1)
-        else:
-            cls = await self.vision.get_classifications_from_camera(CAM, 1)
-        c = cls[0]
-        return c.confidence if c.class_name == "anomalous" else 1.0 - c.confidence
+        """Anomaly score 0..1. With two models loaded (--model both): their average.
+
+        v3 never misses tape but overreacts to some good bolts in today's light;
+        v4 is calm on good bolts but misses subtle tape. Averaging lets each
+        cover the other (14 Nov 14:35).
+        """
+        def val(cls):
+            c = cls[0]
+            return c.confidence if c.class_name == "anomalous" else 1.0 - c.confidence
+        if not aligned:
+            return val(await self.vision.get_classifications_from_camera(CAM, 1))
+        ok, jpg = cv2.imencode(".jpg", align_bolt(frame, bolt))
+        img = ViamImage(jpg.tobytes(), CameraMimeType.JPEG)
+        if self.vision2 is None:
+            self.last_pair = None
+            return val(await self.vision.get_classifications(img, 1))
+        a, b = await asyncio.gather(self.vision.get_classifications(img, 1),
+                                    self.vision2.get_classifications(img, 1))
+        self.last_pair = (val(a), val(b))
+        return sum(self.last_pair) / 2
 
     async def wait_for_bolt(self, poll_s=0.15, quiet=False, timeout=None, defer=()):
         """Block until a bolt (the most isolated one, if several) sits still in view.
@@ -747,7 +764,11 @@ async def mode_run(st, items, aligned, find=False):
                    "height_mm": "" if height is None else round(height, 1), "pick_z": round(zp, 1),
                    "decided_at": iso(t_dec), "first_motion_at": "",
                    "latency_ms": "", "pick_tries": 0, "result": "", "note": ""}
-            print(f"[item {n}] score {score:.3f} -> {decision.upper()} [{BIN_COLOUR[decision]}]"
+            if st.last_pair:
+                notes.append(f"v3 {st.last_pair[0]:.3f}, v4 {st.last_pair[1]:.3f}")
+            print(f"[item {n}] score {score:.3f}"
+                  + (f" (v3 {st.last_pair[0]:.2f}, v4 {st.last_pair[1]:.2f})" if st.last_pair else "")
+                  + f" -> {decision.upper()} [{BIN_COLOUR[decision]}]"
                   f" (conf {row['confidence']})" + ("  [STANDING]" if standing else "")
                   + f"   height {row['height_mm']} mm"
                   + (f" (depth read {st.last_depth_ms} ms)" if height is not None else "")
@@ -831,6 +852,8 @@ async def mode_score(st, aligned):
                                                  and (hgt is None or hgt >= STANDING_TALL_MM))
         d = "HOLD [STANDING]" if stand else decide(s).upper()
         print(f"  height {hgt if hgt is None else round(hgt, 1)} mm -> pick z {pick_z(hgt):.0f}")
+        if st.last_pair:
+            print(f"  v3 {st.last_pair[0]:.3f}   v4 {st.last_pair[1]:.3f}   average {s:.3f}")
         print(f"score {s:.3f} -> {d}   ratio {bolt['length_px'] / max(bolt['width_px'], 1):.1f}   at x {x:.0f} y {y:.0f} mm,"
               f" angle {bolt['angle_deg']:.0f} deg, theta {gripper_theta(bolt['angle_deg']):.0f}")
 
@@ -1006,7 +1029,7 @@ async def main():
                                      "calibrate-overhead", "bins"])
     ap.add_argument("--find-bins", action="store_true",
                     help="run: locate the good/reject bins with the overhead camera")
-    ap.add_argument("--model", choices=["3", "4", "4loose"], default="3",
+    ap.add_argument("--model", choices=["3", "4", "4loose", "both"], default="3",
                     help="which model version is loaded on the machine (sets the limits)")
     ap.add_argument("--go", action="store_true", help="bins: hover over each located bin")
     ap.add_argument("--theta", type=float, default=LAY_THETA, help="laytest: finger roll to try")
@@ -1025,6 +1048,8 @@ async def main():
         st = Station(robot)
         if a.mode in ("run", "score"):
             use_limits_for(a.model)
+            if a.model == "both":
+                st.vision2 = VisionClient.from_robot(robot, VISION_V4)
         if a.mode == "run":
             await mode_run(st, a.items, not a.raw, a.find_bins)
         elif a.mode == "score":
