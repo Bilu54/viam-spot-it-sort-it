@@ -48,9 +48,10 @@ VISION = "anomaly"         # viam-labs:anomalib:vision on ov-anomaly (Arc GPU, f
 HOME, DROPS = "home-pose", {"good": "drop-good", "reject": "drop-reject", "hold": "drop-hold"}
 
 # Decision thresholds on the anomaly score (0 = normal, 1 = anomalous).
-# Measured 13 Nov 17:22, model v2 (aligned crops), 10 bolts across the sheet:
-#   good 0.10 0.27 0.28 0.41 0.49   |   taped 0.74 0.90 1.00 1.00 1.00
-THRESH_GOOD = 0.60         # score below this  -> good bin
+# Measured 13 Nov 19:35, model v3 (aligned, afternoon + evening light), lying bolts:
+#   good  0.39 0.45 0.55 0.60 0.67   |   taped 0.73 0.94 1.00 1.00
+# (v2 at 17:22: good 0.10-0.49, taped 0.74-1.00)
+THRESH_GOOD = 0.63         # score below this  -> good bin
 THRESH_BAD = 0.70          # score at/above    -> reject bin; in between -> hold
 
 # A bolt standing on its head looks nearly round from above (lying bolts are

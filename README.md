@@ -11,7 +11,7 @@ in the **good**, **reject** or **hold** bin, and logs every decision.
 ```
 home pose ─► wrist camera (train-cam crop) ─► find bolt (colour mask)
           ─► anomaly score (PatchCore, OpenVINO, Arc GPU f32)
-          ─► decide: good < 0.60 ≤ hold < 0.70 ≤ reject  ─► LOG LINE
+          ─► decide: good < 0.63 ≤ hold < 0.70 ≤ reject  ─► LOG LINE
           ─► pixel→arm XY (4-point calibration) + wrist angle (image angle − 90°)
           ─► hover 290 mm ─► down 178 mm ─► grab ─► check gripper pos (miss → re-locate, retry)
           ─► home ─► drop-<bin> ─► open ─► home
@@ -79,6 +79,7 @@ Model v2 (aligned crops) is the default. `--raw` sends the unaligned crop, for m
 | reference `fastener-patchcore` | raw crop | another station | n/a | everything 1.0: wrong station, light, pose |
 | v1 | raw 480 px crop | 117 normal / 90 anomalous, timed burst | 0.915 / 0.945 | overlap: good 0.51 to 0.98, taped 0.60 to 1.00; edge bolts score high |
 | v2 | **aligned** bolt crop | 38 normal / 16 anomalous, one shot per Enter | 0.50 / 0.84* | **clean gap**: good 0.10 to 0.49, taped 0.74 to 1.00 |
+| v3 | aligned | v2 data + ~50 normal / ~15 anomalous under evening light | see job 6af7a983 | good 0.39 to 0.67, taped 0.73 to 1.00; robust to the light change that pushed v2's good bolts to 0.87 |
 
 \*v2's training AUROC is not meaningful: with only ~8 held-out normals the exported, normalised
 scores saturate in the job's own test. Live scoring on the station is what counts.
