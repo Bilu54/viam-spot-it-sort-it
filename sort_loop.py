@@ -1029,7 +1029,7 @@ async def main():
                                      "calibrate-overhead", "bins"])
     ap.add_argument("--find-bins", action="store_true",
                     help="run: locate the good/reject bins with the overhead camera")
-    ap.add_argument("--model", choices=["3", "4", "4loose", "both"], default="3",
+    ap.add_argument("--model", choices=["3", "4", "4loose", "both"], default="4loose",
                     help="which model version is loaded on the machine (sets the limits)")
     ap.add_argument("--go", action="store_true", help="bins: hover over each located bin")
     ap.add_argument("--theta", type=float, default=LAY_THETA, help="laytest: finger roll to try")
