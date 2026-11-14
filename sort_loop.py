@@ -158,8 +158,24 @@ def clearance_px(bolt, others):
     return best
 
 
+# Shape alone cannot tell a standing bolt from a short stubby one lying down
+# (14 Nov 12:56: a short hex bolt, ratio ~1.7, was taken for standing; the
+# wider mask from this morning made short bolts look rounder). So:
+#   ratio < ROUND_RATIO           -> standing (seen end-on, nearly round)
+#   ratio < STUBBY_RATIO          -> ask the depth camera: tall = standing
+#   otherwise                     -> lying
+ROUND_RATIO = 1.3
+STUBBY_RATIO = 2.0
+STANDING_TALL_MM = 30.0     # lying bolts read up to ~25 mm (thick head); standing ones 40+
+
+
+def ratio_of(bolt):
+    return bolt["length_px"] / max(bolt["width_px"], 1.0)
+
+
 def is_standing(bolt):
-    return bolt["length_px"] / max(bolt["width_px"], 1.0) < STANDING_RATIO
+    """Might be standing, judged by shape only - used to leave such bolts for last."""
+    return ratio_of(bolt) < STUBBY_RATIO
 
 
 DEFER_PX = 30.0     # a bolt within this of a remembered standing position is that bolt
@@ -641,13 +657,14 @@ async def mode_run(st, items, aligned, find=False):
             n += 1
             frame, bolt, t_seen = found
             score = await st.score(frame, bolt, aligned)
-            standing = is_standing(bolt)
+            maybe = is_standing(bolt)                       # round or stubby from above
+            standing = ratio_of(bolt) < ROUND_RATIO
             standing_by_depth = False
-            # Big lying bolts always pick at Z_PICK, so skip the depth read for
-            # them (~1 s). Small blobs are checked: they may be standing bolts.
-            height = (await st.bolt_height(bolt)
-                      if standing or (DEPTH_CHECK_SMALL and bolt["area"] < SMALL_AREA_PX) else None)
-            if not standing and height is not None and height >= STANDING_H_MM:
+            # Long bolts are lying: no depth read (it costs 0.3-3 s). Round or
+            # stubby shapes get one, and height decides. No reading at all ->
+            # assume standing, because the top-down staged pick is safe either way.
+            height = await st.bolt_height(bolt) if maybe else None
+            if maybe and not standing and (height is None or height >= STANDING_TALL_MM):
                 standing = standing_by_depth = True
             levels = standing_levels(height) if standing else [Z_PICK]
             zp = levels[0]
@@ -785,8 +802,8 @@ async def mode_score(st, aligned):
         stamp = f"{datetime.now():%H%M%S}"
         cv2.imwrite(str(out / f"score_{stamp}_{s:.3f}.jpg"), align_bolt(frame, bolt))
         hgt = await st.bolt_height(bolt)
-        stand = is_standing(bolt) or (hgt is not None and hgt >= STANDING_H_MM
-                                      and bolt["area"] < SMALL_AREA_PX)
+        stand = ratio_of(bolt) < ROUND_RATIO or (is_standing(bolt)
+                                                 and (hgt is None or hgt >= STANDING_TALL_MM))
         d = "HOLD [STANDING]" if stand else decide(s).upper()
         print(f"  height {hgt if hgt is None else round(hgt, 1)} mm -> pick z {pick_z(hgt):.0f}")
         print(f"score {s:.3f} -> {d}   ratio {bolt['length_px'] / max(bolt['width_px'], 1):.1f}   at x {x:.0f} y {y:.0f} mm,"
